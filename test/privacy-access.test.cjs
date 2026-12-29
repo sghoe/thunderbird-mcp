@@ -105,7 +105,7 @@ function loadPrivacyRuntime({ initial = {}, unreadable = [], legacyAddonManager 
   ];
   const sandbox = {
     Services: { prefs },
-    Ci: { nsIPrefBranch: prefTypes },
+    Ci: { nsIPrefBranch: prefTypes, nsITimer: { TYPE_ONE_SHOT: 0 } },
     ChromeUtils: {
       importESModule(uri) {
         if (uri === "resource:///modules/MailServices.sys.mjs") {
@@ -123,6 +123,13 @@ function loadPrivacyRuntime({ initial = {}, unreadable = [], legacyAddonManager 
     console: { warn: (...args) => warnings.push(args), error() {} },
     Core,
     trackCallAttachmentFiles: () => ({ stopCollecting() {}, release() {} }),
+    // Timers of waiting calls (runAsClient); tests fire them by hand.
+    Date: { now: () => sandbox.__clock.now },
+    __clock: { now: 1000, timers: [] },
+    Cc: { "@mozilla.org/timer;1": { createInstance: () => ({
+      initWithCallback(callback, ms) { this.callback = callback; this.ms = ms; sandbox.__clock.timers.push(this); },
+      cancel() { this.cancelled = true; },
+    }) } },
     __testClient: makeTestClient(Core, client),
     // Clients removed or changed while a call waits (runAsClient).
     __staleClients: new Set(),
@@ -158,7 +165,7 @@ function loadPrivacyRuntime({ initial = {}, unreadable = [], legacyAddonManager 
     // Checks that depend on the calling client run as the test client.
     "const asTestClient = (fn) => (...args) => { const previous = activeClient; activeClient = __testClient; try { return fn(...args); } finally { activeClient = previous; } };",
     "this.withoutClient = { isAccountAllowed, clientHasCapability, clientScopeAllows };",
-    "this.clientContext = { runAsClient, current: () => activeClient, isAccountAllowed, stale: __staleClients };",
+    "this.clientContext = { runAsClient, current: () => activeClient, isAccountAllowed, stale: __staleClients, clock: __clock };",
     "this.isAccountAllowed = asTestClient(isAccountAllowed);",
     "this.isToolEnabled = isToolEnabled;",
     "this.isPrivacyOptInEnabled = isPrivacyOptInEnabled;",
@@ -389,6 +396,46 @@ describe("Per-client scope on top of the global settings", () => {
     assert.equal(current(), null);
     // Without waiting there is no gap after authorization: no re-check.
     assert.equal(await runAsClient(b, async () => "ran"), "ran");
+  });
+
+  it("gives up a waiting call before the bridge does, and never runs it later", async () => {
+    const runtime = loadPrivacyRuntime();
+    const { runAsClient, clock, current } = runtime.clientContext;
+    const a = makeTestClient(Core, { id: "a".repeat(32) });
+    const b = makeTestClient(Core, { id: "b".repeat(32) });
+    let releaseA;
+    const gateA = new Promise(resolve => { releaseA = resolve; });
+    const first = runAsClient(a, () => gateA);
+    let ran = false;
+    const second = runAsClient(b, async () => { ran = true; });
+    const [timer] = clock.timers;
+    assert.ok(timer.ms < 30000, "shorter than the bridge's timeout");
+    clock.now += timer.ms;
+    timer.callback();
+    await assert.rejects(second, /still working on another client's call; nothing was done/);
+    releaseA();
+    await first;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(ran, false);
+    assert.equal(current(), null);
+    // The abandoned call no longer blocks others.
+    assert.equal(await runAsClient(b, async () => "ran"), "ran");
+  });
+
+  it("refuses a waiting call whose turn comes after its time (Thunderbird was busy)", async () => {
+    const runtime = loadPrivacyRuntime();
+    const { runAsClient, clock } = runtime.clientContext;
+    const a = makeTestClient(Core, { id: "a".repeat(32) });
+    let releaseA;
+    const first = runAsClient(a, () => new Promise(resolve => { releaseA = resolve; }));
+    let ran = false;
+    const second = runAsClient(makeTestClient(Core, { id: "b".repeat(32) }), async () => { ran = true; });
+    clock.now += 60000; // the timer could not fire
+    releaseA();
+    await first;
+    await assert.rejects(second, /nothing was done/);
+    assert.equal(ran, false);
+    assert.ok(clock.timers.every(timer => timer.cancelled));
   });
 
   it("runs calls of the same client concurrently while nobody waits", async () => {

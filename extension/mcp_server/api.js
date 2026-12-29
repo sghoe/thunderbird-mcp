@@ -819,9 +819,9 @@ const PRIORITY_HINT = PRIORITY_LEVELS.length
 const PRIORITY_RANGE = PRIORITY_LEVELS.length
   ? { min: PRIORITY_LEVELS[0].value, max: PRIORITY_LEVELS[PRIORITY_LEVELS.length - 1].value }
   : { min: -0x80000000, max: 0x7fffffff };
-const STATUS_HINT = STATUS_FLAGS.length
-  ? `a message-flag bitmask from 1 to 4294967295 (${describeLevels(STATUS_FLAGS)})`
-  : "a message-flag bitmask from 1 to 4294967295";
+// Thunderbird writes a status condition as one of these words. It saves any
+// other flag combination as a different condition or as none at all.
+const STATUS_HINT = `one of ${describeLevels(STATUS_FLAGS)}`;
 
 // Our API name, the IDL constant it resolves against, and where its value
 // lives. member/codec default to "str"/"text". No numbers: see above.
@@ -930,7 +930,13 @@ const VALUE_CODECS = {
   },
   status: {
     hint: STATUS_HINT,
-    parse: (raw, label) => parseStrictInteger(raw, label, STATUS_HINT, { min: 1, max: 0xffffffff }),
+    parse: (raw, label) => {
+      const status = parseStrictInteger(raw, label, STATUS_HINT, { min: 1 });
+      if (!STATUS_FLAGS.some(flag => flag.value === status)) {
+        throw new Error(`${label} must be ${STATUS_HINT}, got: ${JSON.stringify(raw)}`);
+      }
+      return status;
+    },
     format: (stored) => String(stored),
   },
   date: {
@@ -1453,13 +1459,18 @@ function getFilterActionRestriction(filter, { allowSending = isFilterSendAllowed
 // client lacks (rules: core/policy.sys.mjs). Unknown actions never pass.
 // deletesPermanently: where the rule runs, "Delete" does not move to Trash
 // (Trash itself, IMAP without move-to-Trash).
-function missingFilterCapabilities(filter, hasCapability, { deletesPermanently = false } = {}) {
+// isTrashTarget(uri): whether a Move target is Trash, i.e. the rule deletes.
+function missingFilterCapabilities(filter, hasCapability, { deletesPermanently = false, isTrashTarget = () => false } = {}) {
   const names = [];
+  let movesToTrash = false;
   for (let i = 0; i < filter.actionCount; i++) {
-    const spec = ACTION_SPECS[filter.getActionAt(i).type];
+    const action = filter.getActionAt(i);
+    const spec = ACTION_SPECS[action.type];
     names.push(spec ? spec.action : "custom");
+    if (spec?.action === "moveToFolder" && isTrashTarget(action.targetFolderUri)) movesToTrash = true;
   }
   const needed = Core.policy.filterActionCapabilities(names);
+  if (movesToTrash) needed.push("mail.delete");
   if (deletesPermanently && names.includes("delete")) needed.push("mail.deletePermanent");
   // A rule's effect reveals whether its conditions matched, so conditions
   // need the read rights for what they inspect: message metadata, and the
@@ -2504,12 +2515,41 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             let activeClient = null;
             let activeClientCalls = 0;
             const clientWaiters = [];
+            // The bridge gives up on a request after 30 seconds. A call must not
+            // start after its caller was told that it failed, so a call that
+            // could not start well before that is refused.
+            const CLIENT_WAIT_MS = 20000;
+
+            // Resolves when another call has finished (the caller checks again)
+            // or when the time is up.
+            function waitForOtherClients(ms) {
+              return new Promise(resolve => {
+                const timer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
+                const wake = () => {
+                  timer.cancel();
+                  resolve();
+                };
+                clientWaiters.push(wake);
+                timer.initWithCallback(() => {
+                  const index = clientWaiters.indexOf(wake);
+                  if (index !== -1) clientWaiters.splice(index, 1);
+                  resolve();
+                }, ms, Ci.nsITimer.TYPE_ONE_SHOT);
+              });
+            }
 
             async function runAsClient(client, fn) {
               let waited = false;
+              const deadline = Date.now() + CLIENT_WAIT_MS;
               while (activeClientCalls > 0 && (activeClient?.id !== client.id || clientWaiters.length > 0)) {
                 waited = true;
-                await new Promise(resolve => clientWaiters.push(resolve));
+                const remaining = deadline - Date.now();
+                if (remaining <= 0) break;
+                await waitForOtherClients(remaining);
+              }
+              // Also when the turn came too late (Thunderbird was busy).
+              if (waited && Date.now() >= deadline) {
+                throw new Error("Thunderbird is still working on another client's call; nothing was done. Try again later.");
               }
               // While waiting, the client may have been removed or changed
               // (rights, token): its call was authorized for the old state.
@@ -4061,6 +4101,25 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               ].includes(status);
             }
 
+            // nsIMsgSend encrypts and signs only what a compose window has set up
+            // (composeSecure, keys, recipients' certificates). Where the identity
+            // asks for either, a message built here would leave in the clear.
+            function endToEndRestriction(identity, mode) {
+              const drafts = mode === Ci.nsIMsgCompDeliverMode.SaveAsDraft;
+              let encrypts;
+              let applies;
+              try {
+                encrypts = identity.encryptionPolicy > 0;
+                applies = drafts ? encrypts && identity.autoEncryptDrafts !== false : encrypts || identity.signMail === true;
+              } catch {
+                return "Not sent or saved: the encryption settings of the identity could not be read";
+              }
+              if (!applies) return null;
+              return drafts
+                ? "Not saved: this identity encrypts its messages and drafts, and a draft saved without the compose window would be unencrypted. Use sendMail with skipReview: false and save the draft in Thunderbird."
+                : `Not sent: this identity ${encrypts ? "encrypts" : "digitally signs"} its messages, which direct sending cannot do. Use skipReview: false to send from Thunderbird's compose window.`;
+            }
+
             // Private attachment copies are no longer needed once the outcome is
             // known; after an unknown outcome Thunderbird may still read them.
             // Saves into Drafts/Outbox run one at a time: their completion is
@@ -4104,6 +4163,8 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               }
 
               const mode = deliverMode ?? Ci.nsIMsgCompDeliverMode.Now;
+              const endToEnd = endToEndRestriction(identity, mode);
+              if (endToEnd) return Promise.resolve({ error: endToEnd });
               // A sent copy lands in the identity's Sent (FCC) folder, possibly in
               // another account; refuse before anything is sent. (Drafts are
               // authorized separately by the callers.)
@@ -7660,12 +7721,31 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               return state === "clear" ? { raw } : { state };
             }
 
+            // Whether the message is stored encrypted, also when Gloda returned its
+            // decrypted parts. Clear-signed mail does not count; an opaque signed
+            // container does, as it can hold encrypted content.
+            function isStoredEncrypted(msgHdr, aMimeMsg) {
+              const hasEncryptedPart = part => !!part && (
+                getMimePartContentTypes(part).some(value => classifyMimeContentType(value) === "encrypted") ||
+                (Array.isArray(part.parts) && part.parts.some(hasEncryptedPart)));
+              if (hasEncryptedPart(aMimeMsg) || hasRecordedEncryption(msgHdr)) return true;
+              try {
+                return classifyRawMessageEncryption(readBoundedRawMessage(msgHdr)) === "encrypted";
+              } catch {
+                return false; // not readable here (e.g. online-only); the parts above decide
+              }
+            }
+
             // Plain-text body for direct reply/forward quoting while the encrypted
             // message preference applies. Returns null when the message must be
             // withheld, otherwise { body } plus { raw } when the body came from the
-            // stored message because Gloda withheld a clear-signed container.
+            // stored message because Gloda withheld a clear-signed container, or
+            // { encrypted: true } when the caller may read the message but direct
+            // sending would quote it unencrypted.
             function getDirectQuoteContent(msgHdr, aMimeMsg, allowEncrypted) {
-              if (allowEncrypted) return { body: extractPlainTextBody(aMimeMsg) };
+              if (allowEncrypted) {
+                return isStoredEncrypted(msgHdr, aMimeMsg) ? { encrypted: true } : { body: extractPlainTextBody(aMimeMsg) };
+              }
               if (!aMimeMsg) return null;
               const state = classifyMimeMessageEncryption(aMimeMsg);
               if (state === "encrypted") return null;
@@ -7690,6 +7770,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             // PGP_MIME_ENCRYPTED.
             const OPENPGP_ENCRYPTION_STATUS_MASK = 0x00000100 | 0x00008000 | 0x00010000 | 0x00020000 | 0x00200000;
             const OUTER_HEADER_MAX_BYTES = 16 * 1024;
+            const ENCRYPTED_QUOTE_ERROR = "Not sent: the original message is encrypted, and direct sending would quote it unencrypted. Use skipReview: false to answer it in Thunderbird's compose window.";
             const WITHHELD_SUBJECT = "[Encrypted message]";
             const ENCRYPTED_DISPLAY_ERROR = "Encrypted messages cannot be displayed while encrypted message access is off. Enable \"Allow MCP clients to read encrypted messages\" in the extension options to allow it.";
 
@@ -8986,15 +9067,18 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 	                      try {
 	                        const quoted = getDirectQuoteContent(msgHdr, aMimeMsg, allowEncrypted);
 	                        if (!quoted) {
-	                          resolve({ error: "Direct reply or automatic drafting of encrypted messages is blocked. Use skipReview: false and saveAsDraft: false to review in Thunderbird, or enable \"Allow MCP clients to read encrypted messages\" in the extension options." });
+	                          resolve({ error: "Direct reply or automatic drafting of encrypted messages is blocked. Use skipReview: false and saveAsDraft: false to review in Thunderbird. Drafting also works after enabling \"Allow MCP clients to read encrypted messages\" in the extension options." });
 	                          return;
 	                        }
-	                        const originalBody = quoted.body;
-
 	                        if (saveAsDraft) {
 	                          openReplyWindow();
 	                          return;
 	                        }
+	                        if (quoted.encrypted) {
+	                          resolve({ error: ENCRYPTED_QUOTE_ERROR });
+	                          return;
+	                        }
+	                        const originalBody = quoted.body;
 
 	                        if (replyAll) {
 	                          composeFields.to = to || msgHdr.author;
@@ -9178,7 +9262,11 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                       try {
                         const quoted = getDirectQuoteContent(msgHdr, aMimeMsg, allowEncrypted);
                         if (!quoted) {
-                          resolve({ error: "Direct reply/forward of encrypted messages is blocked. Use skipReview: false to review in Thunderbird, or enable \"Allow MCP clients to read encrypted messages\" in the extension options." });
+                          resolve({ error: "Direct reply/forward of encrypted messages is blocked. Use skipReview: false to review in Thunderbird." });
+                          return;
+                        }
+                        if (quoted.encrypted) {
+                          resolve({ error: ENCRYPTED_QUOTE_ERROR });
                           return;
                         }
                         // Gloda withheld this clear-signed message's parts, so its
@@ -9384,6 +9472,17 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               }
             }
 
+            // Trash by flag, or the folder the delete tools would use as Trash.
+            function isTrashDestination(folder) {
+              return isTrashOrDescendant(folder) || findTrashFolder(folder)?.URI === folder.URI;
+            }
+
+            // Moving something into Trash deletes it, whichever tool does it.
+            function trashDestinationRestriction(folder) {
+              if (clientHasCapability("mail.delete") || !isTrashDestination(folder)) return null;
+              return { error: "Not permitted for this client: moving into Trash requires mail.delete. Grant it in the Thunderbird MCP options." };
+            }
+
             // Server types whose regular delete moves to Trash (folder not in
             // Trash): local folders, POP3, feeds, IMAP move-to-Trash with a
             // Trash-flagged folder. Anything else counts as permanent.
@@ -9578,6 +9677,8 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   if (targetResult.error) return targetResult;
                   targetFolder = targetResult.folder;
                   if (isOutboxFolder(targetFolder)) return { error: OUTBOX_DESTINATION_ERROR };
+                  const trashError = moveTo ? trashDestinationRestriction(targetFolder) : null;
+                  if (trashError) return trashError;
                 }
 
                 // Find all requested message headers in one pass. Message-IDs
@@ -9710,6 +9811,24 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               }
             }
 
+            // Thunderbird's own menus refuse to rename, move or delete the
+            // account roots and special folders (Inbox, Sent, Trash, ...), but the
+            // calls below them do not. subtree: also refuse a folder that
+            // contains such a folder.
+            function specialFolderRestriction(folder, { subtree = false } = {}) {
+              const refusal = { error: "Special folders (Inbox, Drafts, Sent, Templates, Archives, Junk, Trash, Outbox) and account roots cannot be renamed, moved or deleted, nor can folders whose server does not allow it" };
+              try {
+                const isSpecial = f => f.isServer === true || (f.flags & Ci.nsMsgFolderFlags.SpecialUse) !== 0;
+                if (isSpecial(folder) || folder.canRename === false || folder.deletable === false) return refusal;
+                if (subtree && [...(folder.descendants || [])].some(isSpecial)) {
+                  return { error: "This folder contains a special folder (Inbox, Drafts, Sent, Templates, Archives, Junk, Trash or Outbox) and cannot be moved or deleted" };
+                }
+                return null;
+              } catch {
+                return refusal;
+              }
+            }
+
             function renameFolder(folderPath, newName) {
               try {
                 if (typeof folderPath !== "string" || !folderPath) {
@@ -9722,6 +9841,8 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 const renameResult = getAccessibleFolder(folderPath);
                 if (renameResult.error) return renameResult;
                 const folder = renameResult.folder;
+                const special = specialFolderRestriction(folder);
+                if (special) return special;
                 if (wouldBecomeOutbox(folder.parent, newName)) return { error: OUTBOX_FOLDER_NAME_ERROR };
                 const targetError = filterTargetRestriction(folder);
                 if (targetError) return targetError;
@@ -9752,6 +9873,8 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 if (!parent) {
                   return { error: "Cannot delete a root folder" };
                 }
+                const special = specialFolderRestriction(folder, { subtree: true });
+                if (special) return special;
                 const targetError = filterTargetRestriction(folder);
                 if (targetError) return targetError;
 
@@ -9930,6 +10053,13 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 if (folder.parent && folder.parent.URI === newParentPath) {
                   return { error: "Folder is already under this parent" };
                 }
+                const special = specialFolderRestriction(folder, { subtree: true });
+                if (special) return special;
+                if (folder.server?.key !== newParent.server?.key) {
+                  return { error: "Folders can only be moved within the same account" };
+                }
+                const trashError = trashDestinationRestriction(newParent);
+                if (trashError) return trashError;
                 const targetError = filterTargetRestriction(folder);
                 if (targetError) return targetError;
 
@@ -10012,6 +10142,16 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 return !server.rootFolder.getFolderWithFlags(Ci.nsMsgFolderFlags.Trash);
               } catch {
                 return true;
+              }
+            }
+
+            // Missing Move targets are refused as inaccessible.
+            function isTrashUri(uri) {
+              try {
+                const folder = MailServices.folderLookup.getFolderForURL(uri);
+                return !!folder && isTrashDestination(folder);
+              } catch {
+                return true; // cannot be shown to be another folder
               }
             }
 
@@ -10175,7 +10315,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     visited.add(key);
                     let reason = filter.unparseable ? "unparseable" : null;
                     if (!reason) reason = getFilterActionRestriction(filter, { allowSending: true, checkTargetFolder: getAccessibleFolder });
-                    if (!reason && missingFilterCapabilities(filter, clientHasCapability, { deletesPermanently: filterDeleteIsPermanent(server, folder) }).length) {
+                    if (!reason && missingFilterCapabilities(filter, clientHasCapability, { deletesPermanently: filterDeleteIsPermanent(server, folder), isTrashTarget: isTrashUri }).length) {
                       reason = "missing-capability";
                     }
                     if (!reason) {
@@ -10271,7 +10411,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               if (filter.unparseable) return "unparseable";
               const actionRestriction = getFilterActionRestriction(filter, { allowSending: true, checkTargetFolder: getAccessibleFolder });
               if (actionRestriction) return actionRestriction;
-              if (missingFilterCapabilities(filter, clientHasCapability, { deletesPermanently: filterDeleteIsPermanent(server) }).length) {
+              if (missingFilterCapabilities(filter, clientHasCapability, { deletesPermanently: filterDeleteIsPermanent(server), isTrashTarget: isTrashUri }).length) {
                 return "missing-capability";
               }
               if (filterSenderRestriction(filter, server, { includeDeferred: true })) return "unauthorized-sender";
@@ -10539,6 +10679,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 buildActions(filter, actions, { checkTargetFolder: getAccessibleFolder });
                 const missing = missingFilterCapabilities(filter, clientHasCapability, {
                   deletesPermanently: filterDeleteIsPermanent(server),
+                  isTrashTarget: isTrashUri,
                 });
                 if (missing.length) return filterCapabilityError(missing);
                 const senderError = filterSenderRestriction(filter, server, { includeDeferred: true });
@@ -10668,6 +10809,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 if (!onlyDisable) {
                   const missing = missingFilterCapabilities(candidate, clientHasCapability, {
                     deletesPermanently: filterDeleteIsPermanent(server),
+                    isTrashTarget: isTrashUri,
                   });
                   if (missing.length) return filterCapabilityError(missing);
                   const senderError = filterSenderRestriction(candidate, server, { includeDeferred: true });
@@ -10838,16 +10980,21 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 const temporaryList = filterService.getTempFilterList(folder);
                 const submitted = [];
                 const skipped = [];
+                const blocked = [];
                 for (let i = 0; i < filterList.filterCount; i++) {
                   const filter = filterList.getFilterAt(i);
-                  let reason;
-                  if (!filter.enabled) reason = "disabled";
-                  else if (!(filter.filterType & manualType)) reason = "non-manual";
-                  else if (filter.unparseable) reason = "unparseable";
-                  else reason = getFilterActionRestriction(filter, { allowSending, checkTargetFolder: getAccessibleFolder });
-                  // Rules run with this client's authority: skip rules whose
-                  // actions it may not perform (forward/reply, move, delete...).
-                  if (!reason && missingFilterCapabilities(filter, clientHasCapability, { deletesPermanently }).length) {
+                  // Rules Thunderbird would not run here either.
+                  const idle = !filter.enabled ? "disabled"
+                    : !(filter.filterType & manualType) ? "non-manual"
+                    : filter.unparseable ? "unparseable" : null;
+                  if (idle) {
+                    skipped.push({ name: filter.filterName, reason: idle });
+                    continue;
+                  }
+                  let reason = getFilterActionRestriction(filter, { allowSending, checkTargetFolder: getAccessibleFolder });
+                  // Rules run with this client's authority: it must be allowed
+                  // to perform their actions (forward/reply, move, delete...).
+                  if (!reason && missingFilterCapabilities(filter, clientHasCapability, { deletesPermanently, isTrashTarget: isTrashUri }).length) {
                     reason = "missing-capability";
                   }
                   if (!reason && filterSenderRestriction(filter, folder.server, { includeDeferred: false, folder })) {
@@ -10860,7 +11007,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   }
                   if (!reason) reason = getFilterConditionRestriction(filter, { addressBooksRestricted });
                   if (reason) {
-                    skipped.push({ name: filter.filterName, reason });
+                    blocked.push({ name: filter.filterName, reason });
                     continue;
                   }
                   // The native folder executor runs every supplied rule. Copy
@@ -10873,6 +11020,17 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   copyActions(filter, candidate);
                   temporaryList.insertFilterAt(temporaryList.filterCount, candidate);
                   submitted.push(filter.filterName);
+                }
+                // Rules build on each other: one that moves a message away or
+                // stops the processing protects it from those after it. Without
+                // it, a later rule could delete or forward that message.
+                if (blocked.length) {
+                  const names = blocked.map(({ name, reason }) => `"${name}" (${reason})`).join(", ");
+                  return {
+                    error: `No filter was run: this client may not run ${names}, and the other rules could treat messages differently without it. Disable these rules or change the settings or rights they need in Thunderbird.`,
+                    blocked,
+                    skipped,
+                  };
                 }
                 if (submitted.length) {
                   temporaryList.loggingEnabled = filterList.loggingEnabled;
@@ -11071,6 +11229,12 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               return errors;
             }
 
+            // Optional arguments whose description says that null clears the
+            // field. Everywhere else null means "not given": some clients fill
+            // every optional argument with null, which must not clear or change
+            // anything.
+            const NULL_CLEARS = { updateEvent: ["showAs", "recurrence"] };
+
             /**
              * Coerce tool arguments to match expected schema types.
              * MCP clients may send "true"/"false" as strings for booleans,
@@ -11083,9 +11247,12 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               if (!schema) return args;
               const props = schema.properties || {};
               for (const [key, value] of Object.entries(args)) {
-                if (value === undefined || value === null) continue;
                 const propSchema = Object.prototype.hasOwnProperty.call(props, key) ? props[key] : undefined;
                 if (!propSchema) continue;
+                if (value === undefined || value === null) {
+                  if (!NULL_CLEARS[name]?.includes(key)) delete args[key];
+                  continue;
+                }
                 const expected = propSchema.type;
                 if (expected === "boolean" && typeof value === "string") {
                   if (value === "true") args[key] = true;
@@ -11525,6 +11692,18 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             }
             // Publish running state only after startup has fully succeeded.
             globalThis.__tbMcpHardenedServer = server;
+            // Without a listener the connection file would lead clients, and
+            // their tokens, to whatever process takes the port next.
+            server.onUnexpectedStop = () => {
+              if (globalThis.__tbMcpHardenedServer !== server) return;
+              globalThis.__tbMcpHardenedServer = null;
+              globalThis.__tbMcpHardenedStartPromise = null;
+              globalThis.__tbMcpHardenedLastStartError = "The server stopped unexpectedly";
+              stopConnectionInfoRefreshTimer();
+              removeConnectionInfo();
+              console.error("thunderbird-mcp: the server stopped unexpectedly");
+              writeDiagnostic({ event: "server", outcome: "failed", detail: "stopped" });
+            };
             writeDiagnostic({ event: "server", outcome: "started", status: boundPort, detail: listenAll ? "listen-all" : "loopback" });
             return { success: true, port: boundPort };
           } catch (e) {

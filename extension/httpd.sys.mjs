@@ -352,9 +352,9 @@ export function nsHttpServer() {
   this._identity = new ServerIdentity();
 
   /**
-   * Indicates when the server is to be shut down at the end of the request.
+   * Optional callback for a listener that closed without stop() being called.
    */
-  this._doQuit = false;
+  this.onUnexpectedStop = null;
 
   /**
    * True if the socket in this is closed (and closure notifications have been
@@ -458,6 +458,17 @@ nsHttpServer.prototype = {
       }
     }
     this._socketClosed = true;
+    if (this._socket) {
+      // stop() clears _socket first, so nobody asked for this.
+      this._socket = null;
+      this._identity._teardown();
+      this._stopCallback = () => {};
+      try {
+        this.onUnexpectedStop?.();
+      } catch (e) {
+        dump("!!! error running onUnexpectedStop: " + e + "\n");
+      }
+    }
     if (this._hasOpenConnections()) {
       dumpn("*** open connections!!!");
     }
@@ -511,7 +522,7 @@ nsHttpServer.prototype = {
     }
 
     this._port = port;
-    this._doQuit = this._socketClosed = false;
+    this._socketClosed = false;
 
     this._host = host;
 
@@ -637,8 +648,6 @@ nsHttpServer.prototype = {
     // We can't have this identity any more, and the port on which we're running
     // this server now could be meaningless the next time around.
     this._identity._teardown();
-
-    this._doQuit = false;
 
     // socket-close notification and pending request completion happen async
 
@@ -853,15 +862,6 @@ nsHttpServer.prototype = {
       this._notifyStopped();
     }
   },
-
-  /**
-   * Requests that the server be shut down when possible.
-   */
-  _requestQuit() {
-    dumpn(">>> requesting a quit");
-    dumpStack();
-    this._doQuit = true;
-  },
 };
 
 export var HttpServer = nsHttpServer;
@@ -919,7 +919,7 @@ function resolveIdentityFromHostHeader(identity, hostPort) {
   // NB: We allow an empty port here because, oddly, a colon may be
   //     present even without a port number, e.g. "example.com:"; in this
   //     case the default port applies.
-  if (!HOST_REGEX.test(host) || !/^\d*$/.test(port)) {
+  if (!HOST_REGEX.test(host) || !/^\d*$/.test(port) || +port > 65535) {
     return { error: HTTP_400, reason: "malformed" };
   }
 
@@ -946,6 +946,16 @@ function resolveIdentityFromHostHeader(identity, hostPort) {
   }
 
   return { scheme, host, port };
+}
+
+// ServerIdentity.has() throws for a host or port that is not valid at all; for
+// a request that is simply an unknown location.
+function isKnownLocation(identity, scheme, host, port) {
+  try {
+    return identity.has(scheme, host, port);
+  } catch {
+    return false;
+  }
 }
 // END HOST HEADER IDENTITY HELPERS
 
@@ -1281,13 +1291,6 @@ Connection.prototype = {
 
     var server = this.server;
     server._connectionClosed(this);
-
-    // If an error triggered a server shutdown, act on it now
-    if (server._doQuit) {
-      server.stop(function () {
-        /* not like we can do anything better */
-      });
-    }
   },
 
   /**
@@ -1676,10 +1679,12 @@ RequestReader.prototype = {
       metadata._port = identity.primaryPort;
     }
 
-    NS_ASSERT(
-      identity.has(metadata._scheme, metadata._host, metadata._port),
-      "must have a location we recognize by now!"
-    );
+    if (
+      !isKnownLocation(identity, metadata._scheme, metadata._host, metadata._port)
+    ) {
+      dumpn("*** unrecognized location, 400 time");
+      throw HTTP_400;
+    }
   },
 
   /**
@@ -1687,15 +1692,15 @@ RequestReader.prototype = {
    *
    * @param e
    *   the specific error encountered, which is an HttpError in the case where
-   *   the request is in some way invalid or cannot be fulfilled; if this isn't
-   *   an HttpError we're going to be paranoid and shut down, because that
-   *   shouldn't happen, ever
+   *   the request is in some way invalid or cannot be fulfilled; anything else
+   *   is answered with 500. Upstream shuts the server down in that case, but
+   *   requests arrive here before authentication: no request may stop the
+   *   server and free its port for another process.
    */
   _handleError(e) {
     // Don't fall back into normal processing!
     this._state = READER_FINISHED;
 
-    var server = this._connection.server;
     if (e instanceof HttpError) {
       var code = e.code;
     } else {
@@ -1705,9 +1710,7 @@ RequestReader.prototype = {
           (e.lineNumber ? ", line " + e.lineNumber : "")
       );
 
-      // no idea what happened -- be paranoid and shut down
       code = 500;
-      server._requestQuit();
     }
 
     // make attempted reuse of data an error
@@ -1829,7 +1832,7 @@ RequestReader.prototype = {
       }
 
       if (
-        !serverIdentity.has(scheme, host, port) ||
+        !isKnownLocation(serverIdentity, scheme, host, port) ||
         fullPath.charAt(0) != "/"
       ) {
         dumpn("*** serverIdentity unknown or path does not start with '/'");
@@ -2503,11 +2506,9 @@ ServerHandler.prototype = {
             errorCode +
             " error: " +
             "e2 == " +
-            e2 +
-            ", shutting down server"
+            e2
         );
 
-        connection.server._requestQuit();
         response.abort(e2);
         return;
       }

@@ -120,7 +120,7 @@ async function loadServerInfo() {
       connFile.textContent = info.connectionFile || "--";
     } else {
       statusDot.className = "status-dot stopped";
-      statusText.textContent = info.lastError ? "Failed to start: " + info.lastError : "Not running";
+      statusText.textContent = info.lastError ? "Not running: " + info.lastError : "Not running";
       serverPort.textContent = "--";
       connFile.textContent = "--";
     }

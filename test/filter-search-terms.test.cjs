@@ -304,6 +304,15 @@ function makeAccessibleFolder(uri, { templates = ["tpl@example.invalid"] } = {})
 
 // The helper fixtures above model typed values. Handler tests additionally
 // need native list identity, persistence failures and the submitted list.
+// A rule the client may not run stops the whole run: nothing is submitted.
+function assertBlocked(h, result, expected) {
+  assert.equal(result.success, undefined);
+  assert.match(result.error, /^No filter was run: this client may not run /);
+  assert.deepEqual(Array.from(result.blocked, (entry) => ({ ...entry })), expected);
+  for (const { name, reason } of expected) assert.ok(result.error.includes(`"${name}" (${reason})`), result.error);
+  assert.equal(h.submissions.length, 0);
+}
+
 function makeFilterHarness({
   ci = makeCi(), allowSend, prefError = false,
   getAccessibleFolder = (uri) => ({ folder: makeAccessibleFolder(uri) }),
@@ -330,6 +339,8 @@ function makeFilterHarness({
   // Live rules with the fingerprint in question (liveFilterMatches).
   liveMatches = 1,
   defaultAccount = null,
+  // Folder URIs that count as Trash (moving there deletes).
+  trashTargets = [],
   // Further accounts (e.g. POP accounts deferring into this one).
   otherAccounts = [],
 } = {}) {
@@ -439,7 +450,9 @@ function makeFilterHarness({
         if (result?.folder && !("server" in result.folder)) result.folder.server = account.incomingServer;
         return result;
       },
+      isTrashDestination: (target) => trashTargets.includes(target.URI),
       MailServices: {
+        folderLookup: { getFolderForURL: (uri) => getAccessibleFolder(uri)?.folder || null },
         accounts: {
           get accounts() { return [account, ...otherAccounts]; },
           get allIdentities() { return [account, ...otherAccounts].flatMap((a) => a.identities || []); },
@@ -651,7 +664,7 @@ describe("numeric search values fit their native fields", () => {
   const cases = [
     { attrib: "size", min: 0, max: 4294967295 },
     { attrib: "ageInDays", min: 0, max: 2147483647 },
-    { attrib: "status", min: 1, max: 4294967295 },
+    { attrib: "status", min: 1, max: 65536 },
     { attrib: "priority", min: 2, max: 6 },
     { attrib: "junkPercent", min: 0, max: 100 },
     { attrib: "junkStatus", min: 0, max: 2 },
@@ -826,8 +839,13 @@ describe("condition values are validated strictly", () => {
     assert.equal(buildOne(helpers, { attrib: "priority", op: "isHigherThan", value: "6" }).value.priority, 6);
   });
 
-  it("requires a non-zero flag bitmask for status", () => {
-    reject({ attrib: "status", op: "is", value: "0" }, /message-flag bitmask/);
+  it("accepts only single message flags for status, which survive a restart", () => {
+    // Thunderbird saves flag combinations (3, 5, 4098) and other flags (16) as
+    // another condition or as none.
+    for (const value of ["0", "3", "5", "16", "4098", "4294967295"]) reject({ attrib: "status", op: "is", value }, /must be one of 1=read/);
+    for (const value of ["1", "2", "4", "4096"]) {
+      assert.equal(buildOne(helpers, { attrib: "status", op: "is", value }).value.status, Number(value));
+    }
     reject({ attrib: "status", op: "is", value: "replied" }, /1=read, 2=replied, 4=flagged, 4096=forwarded, 65536=new/);
     assert.equal(buildOne(helpers, { attrib: "status", op: "is", value: "65536" }).value.status, 0x10000);
   });
@@ -967,7 +985,7 @@ describe("the tool schema text is generated from the attribute table", () => {
     assert.match(d, /size: a non-negative integer \(KB\), at most 4294967295/);
     assert.match(d, /ageInDays: a non-negative integer \(days\), at most 2147483647/);
     assert.match(d, /priority: an integer from 2 to 6 \(2=lowest, 3=low, 4=normal, 5=high, 6=highest\)/);
-    assert.match(d, /status: a message-flag bitmask from 1 to 4294967295 \(1=read, 2=replied, 4=flagged, 4096=forwarded, 65536=new\)/);
+    assert.match(d, /status: one of 1=read, 2=replied, 4=flagged, 4096=forwarded, 65536=new/);
     assert.match(d, /date: YYYY-MM-DD \(a local calendar day\); date-times are not accepted/);
     assert.match(d, /junkPercent: an integer from 0 to 100/);
     assert.match(d, /hasAttachment: no value/);
@@ -2051,26 +2069,21 @@ describe("retained Move/Copy actions respect current destination access", () => 
     assert.equal(h.filterList.filters[0].getActionAt(0).type, h.ci.nsMsgFilterAction.MarkRead);
   });
 
-  it("skips entire rules with inaccessible destinations regardless of the sending preference", () => {
+  it("runs nothing while rules have inaccessible destinations regardless of the sending preference", () => {
     for (const allowSend of [false, true]) {
       const h = makeFilterHarness({ allowSend, getAccessibleFolder });
-      const expectedSkipped = [];
+      const expectedBlocked = [];
       for (const type of ["moveToFolder", "copyToFolder"]) {
         for (const value of inaccessible) {
           const name = `${type}: ${value}`;
           h.seed({ name, actions: [{ type: "markRead" }, { type, value }] });
-          expectedSkipped.push({ name, reason: "inaccessible-destination" });
+          expectedBlocked.push({ name, reason: "inaccessible-destination" });
         }
         h.seed({ name: type, actions: [{ type, value: accessible }] });
       }
       const before = h.snapshot();
       const result = h.api.applyFilters("account", h.folder.URI);
-      assert.equal(result.success, true, result.error);
-      assert.equal(result.submittedFilters, 2);
-      assert.deepEqual(Array.from(result.submitted), ["moveToFolder", "copyToFolder"]);
-      assert.deepEqual(Array.from(result.skipped, (entry) => ({ ...entry })), expectedSkipped);
-      assert.equal(h.submissions.length, 1);
-      assert.deepEqual(h.submissions[0].filters.map((filter) => filter.filterName), ["moveToFolder", "copyToFolder"]);
+      assertBlocked(h, result, expectedBlocked);
       assert.equal(h.snapshot(), before);
       assert.equal(h.filterList.saveAttempts, 0);
       assert.deepEqual(h.filterList.mutations, []);
@@ -2080,13 +2093,7 @@ describe("retained Move/Copy actions respect current destination access", () => 
   it("makes no native submission when every destination is inaccessible", () => {
     const h = makeFilterHarness({ getAccessibleFolder });
     h.seed({ actions: [{ type: "moveToFolder", value: inaccessible[0] }] });
-    const result = h.api.applyFilters("account", h.folder.URI);
-    assert.equal(result.success, true, result.error);
-    assert.equal(result.submittedFilters, 0);
-    assert.deepEqual(Array.from(result.skipped, (entry) => ({ ...entry })), [
-      { name: "Existing", reason: "inaccessible-destination" },
-    ]);
-    assert.equal(h.submissions.length, 0);
+    assertBlocked(h, h.api.applyFilters("account", h.folder.URI), [{ name: "Existing", reason: "inaccessible-destination" }]);
   });
 });
 
@@ -2134,29 +2141,47 @@ describe("custom filter actions remain unsupported by mutations", () => {
 describe("stored filter actions need the calling client's capabilities", () => {
   const readOnlyRun = ["filters.read", "filters.manage", "filters.run", "mail.metadata"];
 
-  it("applyFilters skips rules whose actions the client may not perform", () => {
+  it("applyFilters runs nothing when the client may not perform the actions of a rule", () => {
     const h = makeFilterHarness({ allowSend: true, granted: [...readOnlyRun, "mail.flag"] });
     h.seed({ name: "Flag", actions: [{ type: "markRead" }] });
     h.seed({ name: "Move", actions: [{ type: "moveToFolder", value: "imap://account/Archive" }] });
     h.seed({ name: "Delete", actions: [{ type: "delete" }] });
     h.seed({ name: "Forward", actions: [{ type: "forward", value: "target@example.invalid" }] });
     const result = h.api.applyFilters("account", h.folder.URI);
-    assert.equal(result.success, true, result.error);
-    assert.deepEqual(Array.from(result.submitted), ["Flag"]);
-    assert.deepEqual(Array.from(result.skipped, (entry) => ({ ...entry })), [
+    assertBlocked(h, result, [
       { name: "Move", reason: "missing-capability" },
       { name: "Delete", reason: "missing-capability" },
       { name: "Forward", reason: "missing-capability" },
     ]);
-    assert.deepEqual(h.submissions[0].filters.map((filter) => filter.filterName), ["Flag"]);
+  });
+
+  it("applyFilters does not delete what a blocked earlier rule would have moved away", () => {
+    const h = makeFilterHarness({ granted: [...readOnlyRun, "mail.delete", "mail.deletePermanent"] });
+    h.seed({ name: "Keep", actions: [{ type: "moveToFolder", value: "imap://account/Archive" }, { type: "stopExecution" }] });
+    h.seed({ name: "Clean up", actions: [{ type: "delete" }] });
+    assertBlocked(h, h.api.applyFilters("account", h.folder.URI), [{ name: "Keep", reason: "missing-capability" }]);
+  });
+
+  it("rules that move into Trash need mail.delete", () => {
+    const trash = "imap://account/Trash";
+    const conditions = [{ attrib: "subject", op: "contains", value: "x" }];
+    const move = [{ type: "moveToFolder", value: trash }];
+    const granted = [...readOnlyRun, "mail.move"];
+    const h = makeFilterHarness({ granted, trashTargets: [trash] });
+    assert.match(h.api.createFilter("account", "Trash it", true, undefined, conditions, move).error, /require mail\.delete\./);
+    assert.equal(h.api.createFilter("account", "Copy", true, undefined, conditions, [{ type: "copyToFolder", value: trash }]).success, true);
+    assert.equal(h.api.createFilter("account", "Archive", true, undefined, conditions, [{ type: "moveToFolder", value: "imap://account/Archive" }]).success, true);
+    h.seed({ name: "Stored", actions: move });
+    assertBlocked(h, h.api.applyFilters("account", h.folder.URI), [{ name: "Stored", reason: "missing-capability" }]);
+    const allowed = makeFilterHarness({ granted: [...granted, "mail.delete"], trashTargets: [trash] });
+    assert.equal(allowed.api.createFilter("account", "Trash it", true, undefined, conditions, move).success, true);
   });
 
   it("applyFilters runs nothing for a client without a capability set", () => {
     const h = makeFilterHarness({ granted: [] });
     h.seed({ name: "Flag", actions: [{ type: "markRead" }] });
     const result = h.api.applyFilters("account", h.folder.URI);
-    assert.deepEqual(Array.from(result.submitted), []);
-    assert.equal(h.submissions.length, 0);
+    assertBlocked(h, result, [{ name: "Flag", reason: "missing-capability" }]);
   });
 
   it("updateFilter refuses to enable, rename or widen a rule with ungranted actions", () => {
@@ -2189,8 +2214,7 @@ describe("stored filter actions need the calling client's capabilities", () => {
     h.seed({ name: "Delete", actions: [{ type: "delete" }] });
     // Trash: Thunderbird deletes storage there.
     const inTrash = h.api.applyFilters("account", "local://account/Trash");
-    assert.deepEqual(Array.from(inTrash.skipped, (entry) => `${entry.name}:${entry.reason}`), ["Delete:missing-capability"]);
-    assert.equal(h.submissions.length, 0);
+    assertBlocked(h, inTrash, [{ name: "Delete", reason: "missing-capability" }]);
     // Elsewhere on a non-IMAP account it moves to Trash.
     const inInbox = h.api.applyFilters("account", "local://account/Inbox");
     assert.deepEqual(Array.from(inInbox.submitted), ["Delete"]);
@@ -2221,8 +2245,7 @@ describe("stored filter actions need the calling client's capabilities", () => {
     assert.match(unflagged.error, /require mail\.deletePermanent/);
     server.QueryInterface = () => ({ deleteModel: 2 });
     const applied = h.api.applyFilters("account", h.folder.URI);
-    assert.deepEqual(Array.from(applied.skipped, (entry) => `${entry.name}:${entry.reason}`), ["Move model:missing-capability"]);
-    assert.equal(h.submissions.length, 0);
+    assertBlocked(h, applied, [{ name: "Move model", reason: "missing-capability" }]);
   });
 
   it("Forward rules need an identity of the filtered account", () => {
@@ -2232,8 +2255,7 @@ describe("stored filter actions need the calling client's capabilities", () => {
     assert.match(created.error, /may only send through accessible accounts/);
     h.seed({ name: "Stored forward", actions: [{ type: "forward", value: "target@example.invalid" }] });
     const applied = h.api.applyFilters("account", h.folder.URI);
-    assert.deepEqual(Array.from(applied.skipped, (entry) => ({ ...entry })), [{ name: "Stored forward", reason: "unauthorized-sender" }]);
-    assert.equal(h.submissions.length, 0);
+    assertBlocked(h, applied, [{ name: "Stored forward", reason: "unauthorized-sender" }]);
     const updated = h.api.updateFilter("account", 0, "Renamed");
     assert.match(updated.error, /may only send through accessible accounts/);
     assert.equal(h.api.updateFilter("account", 0, undefined, false).success, true);
@@ -2254,8 +2276,7 @@ describe("stored filter actions need the calling client's capabilities", () => {
     h.seed({ name: "Stored forward", actions: [{ type: "forward", value: "target@example.invalid" }] });
     h.seed({ name: "Stored reply", actions: [{ type: "reply", value: REPLY_TEMPLATE }] });
     const applied = h.api.applyFilters("account", h.folder.URI);
-    assert.deepEqual(Array.from(applied.skipped, (e) => `${e.name}:${e.reason}`), ["Stored forward:unauthorized-sender"]);
-    assert.deepEqual(Array.from(applied.submitted), ["Stored reply"]);
+    assertBlocked(h, applied, [{ name: "Stored forward", reason: "unauthorized-sender" }]);
   });
 
   it("sending rules need every POP account that defers into this account", () => {
@@ -2292,7 +2313,7 @@ describe("stored filter actions need the calling client's capabilities", () => {
       assert.match(h.api.createFilter("account", type, true, undefined, conditions, [{ type, value }]).error, /sent copies into an account/, type);
       h.seed({ name: "Stored", actions: [{ type, value }] });
       const applied = h.api.applyFilters("account", h.folder.URI);
-      assert.deepEqual(Array.from(applied.skipped, (e) => `${e.name}:${e.reason}`), ["Stored:unauthorized-sender"], type);
+      assertBlocked(h, applied, [{ name: "Stored", reason: "unauthorized-sender" }]);
     }
   });
 
@@ -2421,13 +2442,12 @@ describe("stored filter actions need the calling client's capabilities", () => {
       assert.equal(plain.api.createFilter("account", "Raise priority", true, undefined, conditions, [{ type: "changePriority", value: 6 }]).success, true);
     });
 
-    it("applyFilters skips rules whose effects periodic rules of the account would see", () => {
+    it("applyFilters refuses rules whose effects periodic rules of the account would see", () => {
       const h = makeFilterHarness({ allowSend: true, granted: [...readOnlyRun, "mail.flag"] });
       h.seed({ name: "Periodic forward", filterType: h.ci.nsMsgFilterType.Periodic, actions: [{ type: "forward", value: "target@example.invalid" }] });
       h.seed({ name: "Tag", actions: [{ type: "markRead" }] });
       const result = h.api.applyFilters("account", h.folder.URI);
-      assert.ok(Array.from(result.skipped).some((e) => e.name === "Tag" && e.reason === "periodic-filter"), JSON.stringify(result));
-      assert.equal(h.submissions.length, 0);
+      assertBlocked(h, result, [{ name: "Tag", reason: "periodic-filter" }]);
     });
 
     it("checks the periodic rules of the account a Move/Copy target belongs to", () => {
@@ -2539,13 +2559,13 @@ describe("stored filter actions need the calling client's capabilities", () => {
     assert.match(subject.error, /mail\.metadata/);
     h.seed({ name: "Stored body rule", conditions: [{ attrib: "body", op: "contains", value: "cobalt" }] });
     const applied = h.api.applyFilters("account", h.folder.URI);
-    assert.deepEqual(Array.from(applied.skipped, (e) => `${e.name}:${e.reason}`), ["Stored body rule:missing-capability"]);
+    assertBlocked(h, applied, [{ name: "Stored body rule", reason: "missing-capability" }]);
     // Unknown (add-on custom) condition attributes count as body access.
     const custom = makeFilterHarness({ granted: [...granted, "mail.metadata"] });
     const rule = custom.seed({ name: "Custom condition" });
     rule.searchTerms[0].attrib = 9999;
     const customRun = custom.api.applyFilters("account", custom.folder.URI);
-    assert.deepEqual(Array.from(customRun.skipped, (e) => `${e.name}:${e.reason}`), ["Custom condition:missing-capability"]);
+    assertBlocked(custom, customRun, [{ name: "Custom condition", reason: "missing-capability" }]);
     // Custom-header conditions only read headers: mail.metadata suffices.
     const header = makeFilterHarness({ granted: [...granted, "mail.metadata"] });
     const listId = header.api.createFilter("account", "List rule", true, undefined, [{ attrib: "otherHeader", op: "contains", value: "x", header: "List-Id" }], markRead);
@@ -2714,15 +2734,13 @@ describe("stored filter actions need the calling client's capabilities", () => {
 });
 
 describe("applyFilters submits only eligible native filters", () => {
-  it("separates enabled manual filters from disabled, non-manual, sending and unparseable rules", () => {
+  it("separates enabled manual filters from disabled, non-manual and unparseable rules", () => {
     const h = makeFilterHarness();
     h.filterList.loggingEnabled = true;
     h.filterList.logStream = { name: "test log" };
     h.seed({ name: "Disabled", enabled: false });
     h.seed({ name: "Outgoing", filterType: h.ci.nsMsgFilterType.PostOutgoing });
     h.seed({ name: "Unparseable", unparseable: true });
-    h.seed({ name: "Forward", actions: [{ type: "forward", value: "target@example.invalid" }] });
-    h.seed({ name: "Reply", actions: [{ type: "reply", value: REPLY_TEMPLATE }] });
     h.seed({ name: "Safe", filterType: h.ci.nsMsgFilterType.Manual });
     h.seed({ name: "Stop", actions: [{ type: "stopExecution" }] });
     const before = h.snapshot();
@@ -2734,8 +2752,6 @@ describe("applyFilters submits only eligible native filters", () => {
       { name: "Disabled", reason: "disabled" },
       { name: "Outgoing", reason: "non-manual" },
       { name: "Unparseable", reason: "unparseable" },
-      { name: "Forward", reason: "sending" },
-      { name: "Reply", reason: "sending" },
     ]);
     assert.equal(Object.hasOwn(result, "enabledFilters"), false);
     assert.equal(h.submissions.length, 1);
@@ -2752,7 +2768,6 @@ describe("applyFilters submits only eligible native filters", () => {
   it("does not call the native service when no rule is eligible", () => {
     const h = makeFilterHarness();
     h.seed({ enabled: false });
-    h.seed({ name: "Sending", actions: [{ type: "forward", value: "target@example.invalid" }] });
     const result = h.api.applyFilters("account", h.folder.URI);
     assert.equal(result.success, true, result.error);
     assert.equal(result.submittedFilters, 0);
@@ -2761,6 +2776,14 @@ describe("applyFilters submits only eligible native filters", () => {
   });
 
   it("submits manual sending rules only after explicit opt-in", () => {
+    const off = makeFilterHarness();
+    off.seed({ name: "Off", enabled: false });
+    off.seed({ name: "Forward", actions: [{ type: "forward", value: "target@example.invalid" }] });
+    off.seed({ name: "Reply", actions: [{ type: "reply", value: REPLY_TEMPLATE }] });
+    off.seed({ name: "Safe" });
+    const refused = off.api.applyFilters("account", off.folder.URI);
+    assertBlocked(off, refused, [{ name: "Forward", reason: "sending" }, { name: "Reply", reason: "sending" }]);
+    assert.deepEqual(Array.from(refused.skipped, (entry) => ({ ...entry })), [{ name: "Off", reason: "disabled" }]);
     const h = makeFilterHarness({ allowSend: true });
     h.seed({ name: "Forward", actions: [{ type: "forward", value: "target@example.invalid" }] });
     h.seed({ name: "Reply", actions: [{ type: "reply", value: REPLY_TEMPLATE }] });
@@ -3040,20 +3063,17 @@ describe("Move/Copy filter actions never target the Outbox", () => {
     assert.equal(result.success, true, result.error);
   });
 
-  it("skips existing rules that would place messages in the Outbox", () => {
+  it("runs nothing while an existing rule would place messages in the Outbox", () => {
     const h = makeFilterHarness({ getAccessibleFolder, allowSend: true });
     h.seed({ name: "Move to Outbox", actions: [{ type: "moveToFolder", value: outbox }] });
     h.seed({ name: "Copy to nested", actions: [{ type: "markRead" }, { type: "copyToFolder", value: nested }] });
     h.seed({ name: "Archive", actions: [{ type: "moveToFolder", value: archive }] });
     const before = h.snapshot();
     const result = h.api.applyFilters("account", h.folder.URI);
-    assert.equal(result.success, true, result.error);
-    assert.deepEqual(Array.from(result.submitted), ["Archive"]);
-    assert.deepEqual(Array.from(result.skipped, (entry) => ({ ...entry })), [
+    assertBlocked(h, result, [
       { name: "Move to Outbox", reason: "outbox-destination" },
       { name: "Copy to nested", reason: "outbox-destination" },
     ]);
-    assert.deepEqual(h.submissions[0].filters.map((filter) => filter.filterName), ["Archive"]);
     assert.equal(h.snapshot(), before);
   });
 
@@ -3108,17 +3128,15 @@ describe("address book filter conditions follow address book access", () => {
     });
   }
 
-  it("skips existing address book rules only while address books are restricted", () => {
+  it("refuses existing address book rules only while address books are restricted", () => {
     for (const addressBooksRestricted of [true, false]) {
       const h = makeFilterHarness({ addressBooksRestricted });
       h.seed({ name: "Known senders", conditions: abConditions("isInAB") });
       h.seed({ name: "Unknown senders", conditions: abConditions("isntInAB") });
       h.seed({ name: "Plain", conditions: plain });
       const result = h.api.applyFilters("account", h.folder.URI);
-      assert.equal(result.success, true, result.error);
       if (addressBooksRestricted) {
-        assert.deepEqual(Array.from(result.submitted), ["Plain"]);
-        assert.deepEqual(Array.from(result.skipped, (entry) => ({ ...entry })), [
+        assertBlocked(h, result, [
           { name: "Known senders", reason: "inaccessible-address-book" },
           { name: "Unknown senders", reason: "inaccessible-address-book" },
         ]);
@@ -3201,13 +3219,11 @@ describe("reply template authorization", () => {
     assert.equal(disabled.success, true, disabled.error);
   });
 
-  it("skips manual execution of a rule whose template is inaccessible", () => {
+  it("refuses manual execution while the template of a rule is inaccessible", () => {
     const h = makeFilterHarness({ allowSend: true, getAccessibleFolder: folderPolicy() });
     h.seed({ name: "Blocked reply", actions: [{ type: "reply", value: BLOCKED_TEMPLATE }] });
     h.seed({ name: "Allowed reply", actions: [{ type: "reply", value: REPLY_TEMPLATE }] });
     const result = h.api.applyFilters("account", h.folder.URI);
-    assert.equal(result.success, true, result.error);
-    assert.deepEqual(Array.from(result.submitted), ["Allowed reply"]);
-    assert.deepEqual(Array.from(result.skipped, (entry) => ({ ...entry })), [{ name: "Blocked reply", reason: "inaccessible-template" }]);
+    assertBlocked(h, result, [{ name: "Blocked reply", reason: "inaccessible-template" }]);
   });
 });

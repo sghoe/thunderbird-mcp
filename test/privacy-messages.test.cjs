@@ -177,11 +177,11 @@ describe("Encrypted message privacy", () => {
             await api.replyToMessage("message-1", "folder", "intro", false, false, undefined, undefined, undefined, undefined, undefined, true),
             await api.forwardMessage("message-1", "folder", "to@example.test", "intro", false, undefined, undefined, undefined, undefined, true),
           ];
+          // An opaque signed container can hold encrypted content.
           for (const reply of replies) {
-            if (allowed) assert.equal(reply.success, true);
-            else assert.match(reply.error, /encrypted messages is blocked/);
+            assert.match(reply.error, allowed ? /direct sending would quote it unencrypted/ : /encrypted messages is blocked/);
           }
-          assert.equal(calls.sends.length, allowed ? 2 : 0);
+          assert.equal(calls.sends.length, 0);
         });
       }
     }
@@ -501,7 +501,8 @@ describe("Encryption classification of joined MIME bodies", () => {
           else assert.match(result.error, /encrypted messages is blocked/);
         }
         assert.equal(calls.sends.length, allowed ? 2 : 0);
-        assert.equal(calls.streams, 0);
+        // With the opt-in, each reply looks for encryption in the stored source.
+        assert.equal(calls.streams, allowed ? 2 : 0);
         if (!isHtml && allowed) assert.ok(calls.sends[1].body.includes(text));
       });
     }

@@ -88,6 +88,7 @@ export const ERROR_CATEGORIES = Object.freeze([
   "Folder",
   "Folder is already under this parent",
   "Folder not found",
+  "Folders can only be moved within the same account",
   "Forward/Reply filter actions are disabled. Enable",
   "Gloda full-text index is not available",
   "Image exceeds per-image base64 limit",
@@ -130,6 +131,7 @@ export const ERROR_CATEGORIES = Object.freeze([
   "No Thunderbird window found",
   "No accessible identity found",
   "No changes specified",
+  "No filter was run",
   "No identity available for direct send",
   "No matching messages found",
   "No occurrence found at recurrenceId",
@@ -157,6 +159,7 @@ export const ERROR_CATEGORIES = Object.freeze([
   "Send failed",
   "Send was not performed",
   "Signature file exceeds the 1 MiB limit or has an invalid size",
+  "Special folders",
   "Specify either",
   "Specify messageId or messageIds, not both",
   "Task not found",
@@ -167,7 +170,9 @@ export const ERROR_CATEGORIES = Object.freeze([
   "The rule could not be recorded in the register of filter rules created through MCP, so it was not created",
   "This Thunderbird",
   "This client has no access to",
+  "This folder contains a special folder",
   "Thunderbird could not parse the recurrence rule",
+  "Thunderbird is still working on another client",
   "Too many clients",
   "Tool is disabled",
   "Transport security error",
@@ -274,7 +279,7 @@ export function categorize(text) {
 const EVENTS = new Set(["server", "request", "tool", "error"]);
 const OUTCOMES = new Set(["ok", "error", "refused", "started", "failed", "log-enabled", "log-disabled"]);
 const OPERATION_STATES = new Set(["opened-for-review", "submitted", "queued", "completed", "failed", "unknown"]);
-const DETAILS = new Set(["auth", "parse-error", "dispatch", "listen-all", "loopback",
+const DETAILS = new Set(["auth", "parse-error", "dispatch", "listen-all", "loopback", "stopped",
   "initialize", "resources/list", "prompts/list", "tools/list", "tools/call", "other-method"]);
 const ERROR_CLASSES = new Set(["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError",
   "URIError", "EvalError", "AggregateError", "InternalError"]);

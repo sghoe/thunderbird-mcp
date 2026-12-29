@@ -161,15 +161,10 @@ describe('bridge request outcomes', () => {
 
   for (const message of [
     toolCall('listFolders'),
-    toolCall('sendMail'),
-    ...['sendMail', 'replyToMessage', 'forwardMessage'].flatMap((name) =>
-      [false, 'false', 1, 'TRUE', ' true', 'true ', 'yes'].map((skipReview) => toolCall(name, { skipReview }))
-    ),
-    ...[false, 'false', 1, 'TRUE', ' true', 'true ', 'yes'].map((saveAsDraft) => toolCall('replyToMessage', { saveAsDraft })),
-    toolCall('unrelatedTool', { skipReview: true }),
+    toolCall('getMessage'),
     { method: 'tools/list', params: { name: 'saveDraft' } },
   ]) {
-    it(`keeps 30 seconds for ${JSON.stringify(message)}`, async () => {
+    it(`reports an ordinary timeout after 30 seconds for ${JSON.stringify(message)}`, async () => {
       const { runtime, requests } = loadRequests();
       const pending = runtime.forwardToThunderbird(message);
       connect(requests[0]);
@@ -182,6 +177,42 @@ describe('bridge request outcomes', () => {
       });
     });
   }
+
+  for (const message of [
+    ...['updateMessage', 'deleteMessages', 'createEvent', 'updateTask', 'createFilter', 'applyFilters', 'emptyTrash', 'deleteFolder', 'updateContact'].map((name) => toolCall(name)),
+    toolCall('sendMail'),
+    ...['sendMail', 'replyToMessage', 'forwardMessage'].flatMap((name) =>
+      [false, 'false', 1, 'TRUE', ' true', 'true ', 'yes'].map((skipReview) => toolCall(name, { skipReview }))
+    ),
+    ...[false, 'false', 1, 'TRUE', ' true', 'true ', 'yes'].map((saveAsDraft) => toolCall('replyToMessage', { saveAsDraft })),
+    toolCall('unrelatedTool', { skipReview: true }),
+  ]) {
+    it(`reports an unknown outcome after 30 seconds for ${JSON.stringify(message)}`, async () => {
+      const { runtime, requests } = loadRequests();
+      const pending = runtime.forwardToThunderbird(message);
+      connect(requests[0]);
+      assert.equal(requests[0].timeoutMs, 30000);
+      requests[0].onTimeout();
+      await assert.rejects(pending, (error) => {
+        assert.match(error.message, /timed out after 30 seconds/);
+        assert.match(error.message, /The outcome is unknown\. Check the result in Thunderbird before retrying/);
+        return true;
+      });
+    });
+  }
+
+  it('knows every tool that changes nothing', () => {
+    const { Core } = require('./helpers/core-modules.cjs');
+    const { runtime } = loadRequests();
+    const api = fs.readFileSync(path.resolve(__dirname, '../extension/mcp_server/core/tool-schemas.sys.mjs'), 'utf8');
+    const names = [...new Set([...api.matchAll(/^ {4}name: "(\w+)",$/gm)].map((match) => match[1]))];
+    assert.ok(names.length > 40);
+    for (const name of names) {
+      const { readOnlyHint } = Core.toolSchemas.toolAnnotations({ name });
+      const harmless = readOnlyHint || ['getMessage', 'getMessages', 'displayMessage'].includes(name);
+      assert.equal(runtime.getThunderbirdRequestPolicy(toolCall(name)).checkPlace === null, harmless, name);
+    }
+  });
 
   for (const [name, args, folderAdvice] of mailOperations) {
     for (const failure of ['request error', 'request close', 'response error', 'response aborted', 'response close']) {

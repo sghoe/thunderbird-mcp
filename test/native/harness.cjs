@@ -84,11 +84,12 @@ async function pairClients(clients, extensionDir = EXTENSION_DIR) {
 
 // mode: "accept" (default); "reject-rcpt" answers RCPT with 550 (a definitive
 // refusal); "reset-after-data" stores the message but resets the connection
-// instead of confirming it (the server accepted it, the client cannot know).
+// instead of confirming it (the server accepted it, the client cannot know);
+// "hold-after-data" confirms a stored message only once release() is called.
 function startSmtpSink() {
   const messages = [];
   const sockets = new Set();
-  const control = { mode: "accept" };
+  const control = { mode: "accept", held: [] };
   const server = net.createServer((socket) => {
     sockets.add(socket);
     socket.on("close", () => sockets.delete(socket));
@@ -113,6 +114,10 @@ function startSmtpSink() {
           if (control.mode === "reset-after-data") {
             socket.resetAndDestroy();
             return;
+          }
+          if (control.mode === "hold-after-data") {
+            control.held.push(() => reply("250 OK queued"));
+            continue;
           }
           reply("250 OK queued");
           continue;
@@ -141,6 +146,7 @@ function startSmtpSink() {
         messages,
         get mode() { return control.mode; },
         set mode(value) { control.mode = value; },
+        release() { for (const confirm of control.held.splice(0)) confirm(); },
         close: () => new Promise((r) => { for (const s of sockets) s.destroy(); server.close(() => r()); }),
       });
     });

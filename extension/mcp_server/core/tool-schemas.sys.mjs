@@ -325,7 +325,7 @@ export function buildTools({ getMessagesLimit, maxAttachments, phoneTypes, addre
         endDate: { type: "string", description: "New end date/time in ISO 8601 format (optional)" },
         location: { type: "string", description: "New event location (optional)" },
         description: { type: "string", description: "New event description (optional)" },
-        status: { type: "string", description: "New VEVENT STATUS: 'tentative', 'confirmed', or 'cancelled' (optional)" },
+        status: { type: "string", description: "New VEVENT STATUS: 'tentative', 'confirmed', or 'cancelled'; an empty string removes it (optional)" },
         showAs: { type: "string", enum: ["busy", "free"], description: "How the event appears in the calendar: 'busy' (solid, TRANSP:OPAQUE + STATUS:CONFIRMED) or 'free' (hatched, TRANSP:TRANSPARENT + STATUS:TENTATIVE). Pass null to clear TRANSP only. Explicit status parameter overrides the STATUS coupling." },
         categories: { type: "array", items: { type: "string" }, description: "Category labels (optional). Category names are case-sensitive; pass an empty array to clear all categories. Use listCategories to get exact existing names before setting." },
         onlineMeeting: { type: "boolean", description: "If true, generates a Microsoft Teams meeting link via Exchange (OWL/Office 365 accounts only). Pass false to remove an existing Teams link." },
@@ -404,11 +404,11 @@ export function buildTools({ getMessagesLimit, maxAttachments, phoneTypes, addre
         taskId: { type: "string", description: "Task ID (from listTasks results)" },
         calendarId: { type: "string", description: "Calendar ID containing the task (from listTasks results)" },
         title: { type: "string", description: "New task title (optional)" },
-        dueDate: { type: "string", description: "New due date in ISO 8601 format (optional)" },
+        dueDate: { type: "string", description: "New due date in ISO 8601 format; an empty string removes it (optional)" },
         description: { type: "string", description: "New task description/body (optional)" },
         completed: { type: "boolean", description: "Set to true to mark the task done (sets percentComplete=100 and records completedDate), false to reopen it (optional)" },
         percentComplete: { type: "integer", description: "Completion percentage 0–100 (optional)" },
-        priority: { type: "integer", description: "Priority: 1=high, 5=normal, 9=low (optional)" },
+        priority: { type: "integer", description: "Priority: 1=high, 5=normal, 9=low, 0=none (optional)" },
       },
       required: ["taskId", "calendarId"],
     },
@@ -637,7 +637,7 @@ export function buildTools({ getMessagesLimit, maxAttachments, phoneTypes, addre
     name: "renameFolder",
     group: "folders", crud: "update",
     title: "Rename Folder",
-    description: "Rename an existing mail folder. Note: on IMAP accounts, server-side completion is asynchronous; verify with listFolders.",
+    description: "Rename an existing mail folder. Special folders (Inbox, Sent, Trash, ...) cannot be renamed. Note: on IMAP accounts, server-side completion is asynchronous; verify with listFolders.",
     inputSchema: {
       type: "object",
       properties: {
@@ -651,7 +651,7 @@ export function buildTools({ getMessagesLimit, maxAttachments, phoneTypes, addre
     name: "deleteFolder",
     group: "folders", crud: "delete",
     title: "Delete Folder",
-    description: "Delete a mail folder and all its contents. Moves to Trash, or permanently deletes if already in Trash. Note: permanent deletion may prompt the user for confirmation. On IMAP accounts, server-side completion is asynchronous; verify with listFolders.",
+    description: "Delete a mail folder and all its contents. Special folders (Inbox, Sent, Trash, ...) and folders containing one cannot be deleted. Moves to Trash, or permanently deletes if already in Trash. Note: permanent deletion may prompt the user for confirmation. On IMAP accounts, server-side completion is asynchronous; verify with listFolders.",
     inputSchema: {
       type: "object",
       properties: {
@@ -784,7 +784,7 @@ export function buildTools({ getMessagesLimit, maxAttachments, phoneTypes, addre
     name: "applyFilters",
     group: "filters", crud: "update",
     title: "Apply Filters",
-    description: `Start enabled Manual rules on a folder. Skip disabled, non-manual, unparseable rules, rules with inaccessible or Outbox Move/Copy destinations, rules with isInAB/isntInAB conditions while address books are inaccessible and, unless ${filterTexts.sendOption} is enabled, Forward/Reply rules. Eligible Custom actions are unsupported. Returns submittedFilters (count), submitted (names), and skipped (names/reasons); processing completes asynchronously.`,
+    description: `Start enabled Manual rules on a folder; disabled, non-manual and unparseable rules are skipped. Runs nothing and returns blocked (names/reasons) if any remaining rule may not run: its actions exceed this client's rights, an inaccessible or Outbox Move/Copy destination, isInAB/isntInAB conditions while address books are inaccessible, Forward/Reply unless ${filterTexts.sendOption} is enabled, or Custom actions. Returns submittedFilters (count), submitted (names), and skipped (names/reasons); processing completes asynchronously.`,
     inputSchema: {
       type: "object",
       properties: {

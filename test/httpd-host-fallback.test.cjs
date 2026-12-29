@@ -22,16 +22,18 @@ function loadHostHeaderIdentityHelpers() {
   vm.createContext(sandbox);
   vm.runInContext(
     `${snippet}
-this.resolveIdentityFromHostHeader = resolveIdentityFromHostHeader;`,
+this.resolveIdentityFromHostHeader = resolveIdentityFromHostHeader;
+this.isKnownLocation = isKnownLocation;`,
     sandbox
   );
   return {
     HTTP_400,
     resolveIdentityFromHostHeader: sandbox.resolveIdentityFromHostHeader,
+    isKnownLocation: sandbox.isKnownLocation,
   };
 }
 
-const { HTTP_400, resolveIdentityFromHostHeader } = loadHostHeaderIdentityHelpers();
+const { HTTP_400, resolveIdentityFromHostHeader, isKnownLocation } = loadHostHeaderIdentityHelpers();
 
 function makeIdentity({
   boundHost = "localhost",
@@ -67,6 +69,20 @@ function assertResolved(result, expected) {
   assert.equal(result.host, expected.host);
   assert.equal(result.port, expected.port);
 }
+
+describe("httpd rejects unusable locations instead of failing", () => {
+  it("answers 400 for ports above 65535", () => {
+    for (const port of ["65536", "99999", "4294967296"]) {
+      assert.equal(resolveIdentityFromHostHeader(makeIdentity(), `localhost:${port}`).error, HTTP_400, port);
+    }
+  });
+
+  it("treats a location the identity cannot check as unknown", () => {
+    assert.equal(isKnownLocation({ has: () => true }, "http", "localhost", 8765), true);
+    assert.equal(isKnownLocation({ has: () => false }, "http", "other", 8765), false);
+    assert.equal(isKnownLocation({ has() { throw new Error("NS_ERROR_ILLEGAL_VALUE"); } }, "http", "x", 99999), false);
+  });
+});
 
 describe("httpd Host header identity resolution", () => {
   it("keeps a recognized Host identity unchanged", () => {

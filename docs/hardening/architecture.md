@@ -31,7 +31,9 @@ direct HTTP client is held to the same rules.
   books.
 * `runAsClient` sets the calling client for the handler; calls of different
   clients never overlap (fair queue), because access checks run deep inside
-  asynchronous handlers. Without a client nothing is accessible.
+  asynchronous handlers. Without a client nothing is accessible. A call that
+  cannot start within 20 seconds is refused: the bridge gives up after 30,
+  and a call must not take effect after its caller was told it failed.
 * The bridge marks requests whose inline attachments it read from local
   paths (`X-Thunderbird-MCP-Local-Files: 1`); the policy then requires
   `files.attach`. The marker only adds requirements, so a direct HTTP client

@@ -78,3 +78,17 @@ v0.9.2 (enforced by `test/tool-contract.test.cjs` and the native parity run).
 | Rights of a paired client can be edited; taking away `filters.autosend` or an account disables all unchanged Forward/Reply rules this client registered, because a rule in one account can use others | such rules stop, like on revocation | enable the rule in Thunderbird if it should go on |
 | Revoke, New token, Remove all clients and Delete exports need a second click | one more click | none |
 | Options > Exported Attachments deletes the files `saveAttachments` wrote | nothing is deleted unless you click | none |
+
+## After the bugs and security audit
+
+| Change | Effect for users | Migration |
+|---|---|---|
+| Requests with an impossible port or location (`Host: localhost:99999`, `CONNECT`) are answered with 400; an internal error answers 500. Previously each could stop the server until the add-on was restarted | the server keeps running; if the listener ever stops by itself, the connection file is removed and the options page shows it | none |
+| Direct sending (`skipReview: true`) is refused for identities that encrypt or sign by default, `saveDraft` for identities that encrypt drafts, and direct reply/forward for encrypted or opaque-signed originals, also with encrypted-message access on | nothing leaves unencrypted that Thunderbird would have encrypted | use the review window (`skipReview: false`) |
+| `renameFolder`, `moveFolder` and `deleteFolder` refuse special folders and account roots; `moveFolder` and `deleteFolder` also folders that contain one; `moveFolder` refuses another account | as in Thunderbird's own menus | none |
+| Moving messages or folders into Trash (`updateMessage` with `moveTo`, `moveFolder`, filter rules with `moveToFolder`) needs `mail.delete` | clients with `mail.move` only cannot delete by moving | grant `mail.delete` where wanted |
+| `null` in optional arguments means "not given" (exceptions: `showAs`, `recurrence` of `updateEvent`); previously it could clear a field or set a date to 1970 | clients that fill every argument with `null` no longer change other fields | pass an empty string to clear `dueDate`, `status`, `location` or `description`, and `0` for a task's `priority` |
+| A call that waits more than 20 seconds for another client's call is refused ("nothing was done"); previously it could run after the bridge had reported a timeout | no late, repeated changes | repeat the call |
+| The bridge reports "The outcome is unknown" for a lost or timed-out response of every tool that changes something, not only for sending and drafts | clients do not repeat a change that may have happened | check in Thunderbird first |
+| `applyFilters` runs nothing if the client may not run one of the enabled Manual rules, and lists those in `blocked`; previously it skipped them and ran the rules after them | a later rule no longer deletes or forwards what a blocked rule would have kept | disable such rules, or grant the rights they need |
+| Filter conditions on `status` accept only 1, 2, 4, 4096 and 65536; Thunderbird loses other combinations when it saves the rule | combinations are refused instead of turning into another condition | use one condition per status |

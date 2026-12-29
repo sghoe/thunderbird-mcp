@@ -342,7 +342,7 @@ describe("filters respect the client's sender account and permanent deletion (na
     }, { client: "trash-filters" });
     assert.equal(created.result.success, true, JSON.stringify(created));
     const applied = await tb.call("applyFilters", { accountId: "account1", folderPath: `${ALICE}/Trash` }, { client: "trash-filters" });
-    assert.ok(applied.result.skipped.some((s) => s.name === "Purge" && s.reason === "missing-capability"), JSON.stringify(applied));
+    assert.ok(applied.result.blocked.some((s) => s.name === "Purge" && s.reason === "missing-capability"), JSON.stringify(applied));
     await h.sleep(1500);
     assert.equal(await folderCount(`${ALICE}/Trash`), 1);
   });

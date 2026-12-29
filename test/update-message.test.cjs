@@ -6,7 +6,7 @@ const { loadFolderTools } = require("./helpers/folder-tools.cjs");
 
 const OUTBOX_FLAG = 0x800; // nsMsgFolderFlags.Queue
 
-function makeHarness({ crossAccount = false, denied = [], copyError = false, filterTargetRestriction } = {}) {
+function makeHarness({ crossAccount = false, denied = [], copyError = false, filterTargetRestriction, capabilities = null } = {}) {
   const mutations = [];
   const copies = [];
   const folderMoves = [];
@@ -43,6 +43,7 @@ function makeHarness({ crossAccount = false, denied = [], copyError = false, fil
       copies.push(args);
     },
     copyFolder(...args) { folderMoves.push(args); },
+    capabilities,
     ...(filterTargetRestriction ? { filterTargetRestriction } : {}),
     periodicFolderRestriction: (target) => (periodicBlocked.includes(target?.server) ? { error: "periodic filter refused" } : null),
   });
@@ -317,5 +318,74 @@ describe("folder changes that would rewrite user filter rules (Stage 5 review ro
     assert.equal(renamed, 0);
     assert.equal(deleted, 0);
     assert.equal(h.folderMoves.length, 0);
+  });
+});
+describe("special folders and Trash", () => {
+  const withActions = (options) => {
+    const h = makeHarness(options);
+    h.done = [];
+    for (const folder of [h.root, h.folder, h.target, h.trash]) {
+      folder.parent = folder === h.root ? null : h.root;
+      folder.rename = () => h.done.push("rename");
+      folder.deleteSelf = () => h.done.push("delete");
+    }
+    h.target.parent = h.folder;
+    return h;
+  };
+  const refused = (h, folder, pattern) => {
+    assert.match(h.runtime.renameFolder(folder.URI, "New name").error, pattern);
+    assert.match(h.runtime.deleteFolder(folder.URI).error, pattern);
+    assert.match(h.runtime.moveFolder(folder.URI, h.outside.URI).error, pattern);
+    assert.deepEqual(h.done, []);
+    assert.equal(h.folderMoves.length, 0);
+  };
+
+  it("never renames, deletes or moves special folders", () => {
+    for (const change of [{ flags: 0x1000 }, { flags: 0x200 }, { flags: 0x100 }, { canRename: false }, { deletable: false }]) {
+      const h = withActions();
+      h.outside = h.trash;
+      Object.assign(h.target, change);
+      refused(h, h.target, /Special folders/);
+    }
+  });
+
+  it("refuses when the folder's role cannot be read", () => {
+    const h = withActions();
+    h.outside = h.trash;
+    Object.defineProperty(h.target, "canRename", { get() { throw new Error("unreadable"); } });
+    refused(h, h.target, /Special folders/);
+  });
+
+  it("does not delete or move a folder that contains a special folder, but renames it", () => {
+    const h = withActions();
+    h.target.descendants = [{ flags: 0 }, { flags: 0x4000 }];
+    assert.match(h.runtime.deleteFolder(h.target.URI).error, /contains a special folder/);
+    assert.match(h.runtime.moveFolder(h.target.URI, h.root.URI).error, /contains a special folder/);
+    assert.deepEqual(h.done, []);
+    assert.equal(h.folderMoves.length, 0);
+    assert.equal(h.runtime.renameFolder(h.target.URI, "New name").success, true);
+  });
+
+  it("moves folders only within their account", () => {
+    const h = withActions({ crossAccount: true });
+    h.target.server.key = "server2";
+    h.folder.server.key = "server1";
+    assert.match(h.runtime.moveFolder(h.target.URI, h.root.URI).error, /within the same account/);
+    assert.equal(h.folderMoves.length, 0);
+  });
+
+  it("needs mail.delete to move a folder or message into Trash, not to copy there", async () => {
+    const limited = withActions({ capabilities: ["mail.move", "folders.write"] });
+    assert.match(limited.runtime.moveFolder(limited.target.URI, limited.trash.URI).error, /requires mail\.delete/);
+    assert.equal(limited.folderMoves.length, 0);
+    const moved = await limited.update({ read: true, moveTo: limited.trash.URI });
+    assert.match(moved.error, /requires mail\.delete/);
+    assert.equal(limited.mutations.length, 0, "refused before any change");
+    assert.equal(limited.copies.length, 0);
+    assert.equal((await limited.update({ copyTo: limited.trash.URI })).success, true);
+    assert.equal((await limited.update({ moveTo: limited.target.URI })).success, true);
+    const full = withActions({ capabilities: ["mail.move", "folders.write", "mail.delete"] });
+    assert.equal(full.runtime.moveFolder(full.target.URI, full.trash.URI).success, true);
+    assert.equal((await full.update({ moveTo: full.trash.URI })).success, true);
   });
 });

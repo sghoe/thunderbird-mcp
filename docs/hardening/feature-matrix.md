@@ -53,9 +53,9 @@ scenario labels in the parity run.
 | Tool | Relevant arguments | Effect | Native |
 |---|---|---|---|
 | `createFolder` | `parentFolderPath`, `name` | folder write | ✔ |
-| `renameFolder` | `folderPath`, `newName` | folder write; also rewrites Move/Copy targets of filter rules (Stage 5: refused if a rule of an account the client may not use targets the folder or a subfolder; needs `filters.foreign` if a rule not created through MCP does) | ✔ |
-| `moveFolder` | `folderPath`, `newParentPath` (same account) | folder write; rewrites filter targets like `renameFolder` | ✔ |
-| `deleteFolder` | `folderPath` | delete (Trash; **permanent** if already in Trash); rewrites filter targets like `renameFolder` | ✔ |
+| `renameFolder` | `folderPath`, `newName` | folder write (not special folders); also rewrites Move/Copy targets of filter rules (Stage 5: refused if a rule of an account the client may not use targets the folder or a subfolder; needs `filters.foreign` if a rule not created through MCP does) | ✔ |
+| `moveFolder` | `folderPath`, `newParentPath` (same account) | folder write (not special folders, only within the account; into Trash also delete); rewrites filter targets like `renameFolder` | ✔ |
+| `deleteFolder` | `folderPath` | delete (not special folders; Trash; **permanent** if already in Trash); rewrites filter targets like `renameFolder` | ✔ |
 | `emptyTrash` | `accountId` | **permanent delete** | ✔ |
 | `emptyJunk` | `accountId` | **permanent delete** | ✔ |
 
@@ -77,7 +77,7 @@ scenario labels in the parity run.
 | `updateFilter` | `filterIndex`, any field | filter management | ✔ |
 | `deleteFilter` | `filterIndex` | filter management | ✔ |
 | `reorderFilters` | `fromIndex`, `toIndex` | filter management (changes which rules run) | ✔ |
-| `applyFilters` | `accountId`, `folderPath` | filter **execution** on existing mail | ✔ |
+| `applyFilters` | `accountId`, `folderPath` | filter **execution** on existing mail (all or nothing: refused if the client may not run one of the rules) | ✔ |
 
 ## Contacts
 

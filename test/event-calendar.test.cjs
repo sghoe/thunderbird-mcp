@@ -136,7 +136,7 @@ describe("Production occurrence updates and deletion", () => {
 
     it(`${name} rejects recurrenceId on a non-recurring event`, async () => {
       const runtime = loadCalendarRuntime();
-      runtime.seedEvent();
+      runtime.seedEvent({ id: ids.eventId });
       const result = await runtime.invoke(name, {
         ...ids, recurrenceId, ...(name === "updateEvent" ? { title: "Changed" } : {}),
       });
@@ -347,5 +347,32 @@ describe("Production event/task review defaults and tool schemas", () => {
     for (const recurrence of [null, "", "FREQ=WEEKLY"]) {
       assert.equal(runtime.validateToolArgs("updateEvent", { ...ids, recurrence }).length, 0);
     }
+  });
+});
+
+describe("null in optional arguments means not given", () => {
+  const eventNulls = Object.fromEntries(["title", "startDate", "endDate", "location", "description", "status",
+    "categories", "onlineMeeting", "recurrenceId", "attendees"].map(name => [name, null]));
+
+  it("leaves everything else of an event unchanged", async () => {
+    const runtime = loadCalendarRuntime();
+    const event = runtime.seedEvent({ id: ids.eventId });
+    const before = event.startDate;
+    const result = await runtime.invoke("updateEvent", { ...eventNulls, ...ids, title: "Renamed" });
+    assert.equal(result.success, true, result.error);
+    assert.deepEqual(plain(result.updated ?? result.changes), ["title"]);
+    const saved = runtime.calls.modifies[0].item;
+    assert.equal(saved.title, "Renamed");
+    assert.equal(saved.startDate.nativeTime, before.nativeTime);
+  });
+
+  it("drops the argument unless its description gives null a meaning", () => {
+    const runtime = loadCalendarRuntime();
+    const coerce = (name, args) => plain(runtime.coerceToolArgs(name, args));
+    assert.deepEqual(coerce("updateEvent", { eventId: "e", status: null, showAs: null, recurrence: null }), { eventId: "e", showAs: null, recurrence: null });
+    assert.deepEqual(coerce("updateTask", { taskId: "t", dueDate: null, percentComplete: null, priority: null }), { taskId: "t" });
+    assert.deepEqual(coerce("updateTask", { taskId: "t", dueDate: "" }), { taskId: "t", dueDate: "" });
+    // Unknown arguments and missing required ones are still reported.
+    assert.match(runtime.validateToolArgs("updateTask", coerce("updateTask", { nope: null, taskId: null })).join(), /taskId.*Unknown parameter: nope/s);
   });
 });

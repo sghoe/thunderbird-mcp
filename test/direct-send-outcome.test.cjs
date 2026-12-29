@@ -22,7 +22,8 @@ function snippet(name) {
 
 function loadSend(options = {}) {
   const state = { calls: [], dispositions: [], result: undefined };
-  const identity = { key: "sender", email: "sender@example.test", fccReplyFollowsParent: !!options.followsParent };
+  const identity = { key: "sender", email: "sender@example.test", fccReplyFollowsParent: !!options.followsParent, encryptionPolicy: 0, signMail: false, autoEncryptDrafts: true, ...options.identity };
+  if (options.unreadableIdentity) Object.defineProperty(identity, "encryptionPolicy", { get() { throw new Error("unreadable"); } });
   const timer = {
     cancelled: false,
     initWithCallback(callback, delay) { this.callback = callback; this.delay = delay; },
@@ -111,7 +112,8 @@ function loadSend(options = {}) {
     resolveComposeFormat: () => ({ useHtml: false, format: 0 }),
     PREF_ALLOW_ENCRYPTED_MESSAGES: "encrypted",
     isPrivacyOptInEnabled: () => false,
-    getDirectQuoteContent: () => ({ body: "Original body" }),
+    getDirectQuoteContent: () => (options.encryptedOriginal ? { encrypted: true } : { body: "Original body" }),
+    ENCRYPTED_QUOTE_ERROR: "Not sent: the original message is encrypted",
   };
   const dispositionStart = source.indexOf("function markMessageDispositionState(");
   const dispositionEnd = source.indexOf("// BEGIN DIRECT SEND HELPER", dispositionStart);
@@ -570,4 +572,41 @@ describe("queuedSaveRestriction (Stage 5 review round 4)", () => {
       assert.equal(result.operationState, "failed");
     });
   }
+});
+describe("direct delivery never downgrades end-to-end encryption", () => {
+  const refuses = async (options, tool, mode, pattern) => {
+    const h = loadSend(options);
+    const value = await h.start(tool, mode);
+    assert.match(value.error, pattern);
+    // An error without a state becomes "failed" (finalizeOperationState).
+    assert.equal(value.operationState ?? "failed", "failed");
+    assert.equal(h.state.calls.length, 0, "no message created");
+  };
+  const goesOut = (options, mode) => {
+    const h = loadSend(options);
+    h.start("direct", mode);
+    assert.equal(h.state.calls.length, 1, JSON.stringify(options));
+  };
+
+  it("refuses direct sending where the identity encrypts or signs", async () => {
+    for (const mode of [undefined, modes.Later]) {
+      await refuses({ identity: { encryptionPolicy: 1 } }, "direct", mode, /encrypts its messages, which direct sending cannot do/);
+      await refuses({ identity: { encryptionPolicy: 2 } }, "direct", mode, /encrypts its messages/);
+      await refuses({ identity: { signMail: true } }, "direct", mode, /digitally signs its messages/);
+      await refuses({ unreadableIdentity: true }, "direct", mode, /could not be read/);
+    }
+    for (const tool of ["reply", "forward"]) await refuses({ identity: { encryptionPolicy: 1 } }, tool, undefined, /encrypts its messages/);
+  });
+
+  it("refuses unencrypted drafts only where drafts are encrypted", async () => {
+    await refuses({ identity: { encryptionPolicy: 1 } }, "direct", modes.SaveAsDraft, /Not saved: this identity encrypts/);
+    goesOut({ identity: { encryptionPolicy: 1, autoEncryptDrafts: false } }, modes.SaveAsDraft);
+    goesOut({ identity: { signMail: true } }, modes.SaveAsDraft);
+    goesOut({}, modes.SaveAsDraft);
+    goesOut({});
+  });
+
+  it("refuses to quote an encrypted original in a direct reply or forward", async () => {
+    for (const tool of ["reply", "forward"]) await refuses({ encryptedOriginal: true }, tool, undefined, /original message is encrypted/);
+  });
 });

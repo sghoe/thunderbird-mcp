@@ -203,7 +203,7 @@ describe("options server status", () => {
     const failed = await api.start();
     const ui = loadServerStatus(api);
     await ui.loadServerInfo();
-    assert.equal(ui.statusText.textContent, "Failed to start: " + failed.error);
+    assert.equal(ui.statusText.textContent, "Not running: " + failed.error);
     assert.equal(ui.statusDot.className, "status-dot stopped");
     assert.equal(ui.retryServerBtn.hidden, false);
     assert.equal(ui.serverPort.textContent, "--");
@@ -234,7 +234,7 @@ describe("options server status", () => {
     state.writeError = new Error("connection file is not writable");
     await ui.retryServerBtn.click();
     assert.equal((await api.getServerInfo()).lastError, "Error: connection file is not writable");
-    assert.equal(ui.statusText.textContent, "Failed to start: Error: connection file is not writable");
+    assert.equal(ui.statusText.textContent, "Not running: Error: connection file is not writable");
     assert.equal(ui.retryServerBtn.hidden, false);
     assert.equal(ui.retryServerBtn.disabled, false);
     assert.equal(ui.statusDot.className, "status-dot stopped");
@@ -254,10 +254,31 @@ describe("options server status", () => {
     assert.equal(ui.statusText.textContent, "Running");
     assert.equal(ui.retryServerBtn.hidden, true);
     await ui.saveListenAllBtn.click();
-    assert.equal(ui.statusText.textContent, "Failed to start: Cannot bind to port");
+    assert.equal(ui.statusText.textContent, "Not running: Cannot bind to port");
     assert.equal(ui.retryServerBtn.hidden, false);
     assert.equal(ui.saveListenAllStatus.textContent, "Cannot bind to port");
     assert.equal(ui.saveListenAllBtn.disabled, false);
+  });
+
+  it("removes the connection file and allows a restart when the listener stops unexpectedly", async () => {
+    const { api, state } = loadServerLifecycle();
+    assert.equal((await api.start()).success, true);
+    assert.notEqual(state.connection, null);
+    const [server] = state.servers;
+    server.listening = false;
+    server.onUnexpectedStop();
+    assert.equal(state.connection, null);
+    const info = await api.getServerInfo();
+    assert.equal(info.running, false);
+    assert.equal(info.lastError, "The server stopped unexpectedly");
+    assert.ok(state.timers.every(timer => timer.cancelled));
+    assert.ok(state.diagnostics.some(entry => entry.outcome === "failed" && entry.detail === "stopped"));
+    assert.equal((await api.start()).success, true);
+    assert.equal(state.servers.length, 2);
+    // A late report of the old listener does not touch the new one.
+    server.onUnexpectedStop();
+    assert.notEqual(state.connection, null);
+    assert.equal((await api.getServerInfo()).running, true);
   });
 
   it("reenables Retry if the experiment API rejects the call", async () => {

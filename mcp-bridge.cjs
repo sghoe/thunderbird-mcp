@@ -1306,8 +1306,18 @@ const REQUEST_TIMEOUT = 30000;
 const LOCAL_FILES_HEADER = 'X-Thunderbird-MCP-Local-Files';
 const MAIL_OPERATION_TIMEOUT = 150000;
 
+// Tools that change nothing in Thunderbird, so a lost response is harmless.
+// Every other tool, also one this bridge does not know yet, may have acted.
+const HARMLESS_TOOLS = new Set([
+  'listAccounts', 'listFolders', 'getAccountAccess', 'searchMessages', 'getRecentMessages',
+  'listTags', 'listFilters', 'searchContacts', 'getContact',
+  'listCalendars', 'listCategories', 'listEvents', 'listTasks',
+  'getMessage', 'getMessages', 'displayMessage',
+]);
+
 function getThunderbirdRequestPolicy(message) {
   let checkFolders = null;
+  let checkPlace = null;
   if (message?.method === 'tools/call') {
     const name = message.params?.name;
     const args = message.params?.arguments;
@@ -1320,10 +1330,12 @@ function getThunderbirdRequestPolicy(message) {
     } else if (['sendMail', 'replyToMessage', 'forwardMessage'].includes(name) && skipReview) {
       checkFolders = 'the Sent folder and the Outbox';
     }
+    if (checkFolders) checkPlace = checkFolders;
+    else if (!HARMLESS_TOOLS.has(name)) checkPlace = 'the result';
   }
   return {
     timeoutMs: checkFolders ? MAIL_OPERATION_TIMEOUT : REQUEST_TIMEOUT,
-    checkFolders,
+    checkPlace,
   };
 }
 
@@ -1342,9 +1354,9 @@ function tryRequest(hostname, postData, port, token, policy) {
       // Writes are queued before connecting. A refused connection cannot have
       // dispatched the operation, but a lost connected socket may have done so
       // even when the entire request has not finished flushing yet.
-      if (policy.checkFolders && connected && requestStarted) {
+      if (policy.checkPlace && connected && requestStarted) {
         error = new Error(
-          `${error.message}. The outcome is unknown. Check ${policy.checkFolders} in Thunderbird before retrying.`,
+          `${error.message}. The outcome is unknown. Check ${policy.checkPlace} in Thunderbird before retrying.`,
           { cause: error }
         );
       }

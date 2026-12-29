@@ -93,7 +93,7 @@ describe("account-bound policy for templates, drafts and calendar items (native)
     assert.match(r.result.error, /Templates flag/);
   });
 
-  it("B: accepts an accessible template, then skips the rule after it is pointed at a restricted one", async () => {
+  it("B: accepts an accessible template, then refuses to run the rule after it is pointed at a restricted one", async () => {
     const created = await tb.call("createFilter", { accountId: "account1", name: "Auto reply", type: 16, conditions,
       actions: [{ type: "reply", value: `${ALICE}/Templates?messageId=alice-tpl@allowed.test&subject=Thanks` }] });
     assert.equal(created.result.success, true, created.result.error);
@@ -110,8 +110,8 @@ describe("account-bound policy for templates, drafts and calendar items (native)
     `, { value: `${BOB}/Templates?messageId=bob-tpl@blocked.test&subject=Secret template` });
     const sentBefore = tb.smtp.messages.length;
     const applied = await tb.call("applyFilters", { accountId: "account1", folderPath: `${ALICE}/Inbox` });
-    assert.equal(applied.result.success, true, applied.result.error);
-    assert.deepEqual(applied.result.skipped.find((s) => s.name === "Auto reply"), { name: "Auto reply", reason: "inaccessible-template" });
+    assert.match(applied.result.error, /^No filter was run/);
+    assert.deepEqual(applied.result.blocked.find((s) => s.name === "Auto reply"), { name: "Auto reply", reason: "inaccessible-template" });
     const renamed = await tb.call("updateFilter", { accountId: "account1", filterIndex: 0, name: "Renamed" });
     assert.match(renamed.result.error, /Reply template not accessible/);
     await h.sleep(2000);
