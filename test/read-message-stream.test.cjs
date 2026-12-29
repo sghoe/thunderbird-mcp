@@ -115,7 +115,7 @@ function loadGetMessage({ stream, log, findMessageError }) {
   const source = fs.readFileSync(apiPath, "utf8");
   const helperStart = source.indexOf("// BEGIN RAW MIME ATTACHMENT HELPERS");
   const helperEnd = source.indexOf("// END RAW MIME ATTACHMENT HELPERS");
-  const getMessageStart = source.indexOf("function loadMimeMessage(");
+  const getMessageStart = source.indexOf("// BEGIN MIME MESSAGE LOADING");
   const getMessageEnd = source.indexOf(
     "async function getMessages(",
     getMessageStart
@@ -135,6 +135,7 @@ function loadGetMessage({ stream, log, findMessageError }) {
     ChromeUtils: {
       importESModule: () => ({
         MsgHdrToMimeMessage: (hdr, _listener, callback) => callback(hdr, { parts: [] }),
+        setTimeout, clearTimeout,
       }),
     },
     findMessage() {

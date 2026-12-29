@@ -65,7 +65,7 @@ scenario labels in the parity run.
 |---|---|---|---|
 | `sendMail` | recipients incl. `cc`/`bcc`, `isHtml`, `from`, `attachments` (paths / base64), `skipReview`, `includeSignature` | review window, or **unattended send**; local file use; Sent/FCC copy | ✔ review, direct, direct with re-attached export |
 | `saveDraft` | threading (`inReplyTo`, `references`), `replaceMessageId`/`replaceFolderPath`, `attachments`, `includeSignature` | draft write into the identity's Drafts folder | ✔ new, replace |
-| `replyToMessage` | `replyAll`, recipients, `attachments`, `skipReview`, `saveAsDraft` | review window, unattended send, or draft | ✔ review, direct, saveAsDraft |
+| `replyToMessage` | `replyAll`, recipients, `attachments`, `skipReview`, `saveAsDraft` | review window, unattended send, or draft; direct replies use the same recipients as Thunderbird's own reply | ✔ review, direct, saveAsDraft, recipients compared |
 | `forwardMessage` | recipients, `attachments`, `skipReview` | review window (native ForwardInline) or unattended send incl. original attachments | ✔ review, direct |
 
 ## Filters

@@ -57,6 +57,7 @@ function loadReply(options = {}) {
           calls.mime.push(mimeOptions);
           callback(hdr, options.mime || { contentType: "text/plain", body: "original text" });
         },
+        setTimeout, clearTimeout,
       }),
     },
     Ci: { nsIMsgCompType: { Reply: 1, ReplyAll: 2 }, nsITimer: { TYPE_ONE_SHOT: 0 }, nsMsgFolderFlags: { Drafts: 0x400 } },
@@ -152,6 +153,7 @@ function loadReply(options = {}) {
     snippet("ENCRYPTED MESSAGE GUARD"), snippet("DRAFT HELPERS"),
     source.slice(accessStart, accessEnd),
     snippet("COMPOSE WINDOW DRAFT HELPER"),
+    snippet("MIME MESSAGE LOADING"),
     snippet("REPLY TOOL"),
     snippet("TOOL CALL DISPATCH"),
   ].join("\n"), sandbox);
@@ -301,6 +303,7 @@ describe("replyToMessage saveAsDraft", () => {
     it(`restores window state before returning ${completion} and ignores late successful completion`, async () => {
       const { reply, calls } = loadReply({ mode: "pending" });
       const pending = reply();
+      await new Promise(resolve => setImmediate(resolve));
       const win = calls.windows[0];
       assert.equal(win.gCloseWindowAfterSave, true);
       assert.notEqual(win.DisplaySaveFolderDlg, win.originalDialog);

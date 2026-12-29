@@ -3474,6 +3474,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 
             // END NATIVE ATTACHMENT CONVERSION
 
+            // BEGIN REPLY RECIPIENTS
             function splitAddressHeader(header) {
               return (header || "").match(/(?:[^,"]|"[^"]*")+/g) || [];
             }
@@ -3498,7 +3499,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               return merged.join(", ");
             }
 
-            function getReplyAllCcRecipients(msgHdr, folder) {
+            function getOwnAddresses(folder) {
               const ownAccount = MailServices.accounts.findAccountForServer(folder.server);
               const ownEmails = new Set();
               if (ownAccount) {
@@ -3506,6 +3507,11 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   if (identity.email) ownEmails.add(identity.email.toLowerCase());
                 }
               }
+              return ownEmails;
+            }
+
+            function getReplyAllCcRecipients(msgHdr, folder) {
+              const ownEmails = getOwnAddresses(folder);
 
               const allRecipients = [
                 ...splitAddressHeader(msgHdr.recipients),
@@ -3524,6 +3530,52 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 
               return uniqueRecipients.join(", ");
             }
+
+            // Recipients of a direct reply, chosen as Thunderbird's own reply
+            // does: Reply-To before From; Mail-Reply-To for a reply to one;
+            // Mail-Followup-To for a reply to all. A Reply-To that only names the
+            // mailing list (List-Post) is ignored for a reply to one, unless the
+            // user turned that off, and a reply to all then keeps the author.
+            // The headers are the sender's text: values without a usable address
+            // are ignored, as are the user's own addresses.
+            function getDirectReplyRecipients(msgHdr, mimeMsg, folder, replyAll) {
+              const ownEmails = getOwnAddresses(folder);
+              const header = (name) => (mimeMsg?.headers?.[name] || []).join(", ");
+              const parse = (value) => {
+                if (!value) return [];
+                try {
+                  return [...MailServices.headerParser.parseEncodedHeader(value, null)]
+                    .filter(({ email }) => /^[^\s@]+@[^\s@]+$/.test(email || "") && !ownEmails.has(email.toLowerCase()));
+                } catch {
+                  return [];
+                }
+              };
+              const format = (addresses) => MailServices.headerParser.makeMimeHeader(addresses);
+              const author = msgHdr.author;
+
+              if (replyAll) {
+                const followup = parse(header("mail-followup-to"));
+                if (followup.length) return { to: format(followup), cc: "" };
+              } else {
+                const single = parse(header("mail-reply-to"));
+                if (single.length) return { to: format(single), cc: "" };
+              }
+
+              let to = author;
+              // The message database keeps Reply-To too, for a message whose
+              // MIME tree could not be built.
+              const replyTo = parse(header("reply-to") || msgHdr.getStringProperty?.("replyTo"));
+              if (replyTo.length) {
+                to = format(replyTo);
+                const listPost = /<mailto:([^>?]+)/i.exec(header("list-post"))?.[1]?.trim().toLowerCase();
+                if (listPost && replyTo.length === 1 && replyTo[0].email.toLowerCase() === listPost &&
+                    Services.prefs.getBoolPref("mail.override_list_reply_to", true)) {
+                  to = replyAll ? mergeAddressHeaders(to, author) : author;
+                }
+              }
+              return { to, cc: replyAll ? getReplyAllCcRecipients(msgHdr, folder) : "" };
+            }
+            // END REPLY RECIPIENTS
 
             function getIdentityAutoRecipientHeader(identity, kind) {
               if (!identity) return "";
@@ -3701,9 +3753,8 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             // it (MessageSend notifyListenerOnStopCopy -> _doFcc2). A save only
             // counts as completed once a message that was not there before the
             // copy (new message key) with the expected Message-ID is in the
-            // intended folder. A replaced local draft keeps the replaced
-            // header's Message-ID in the database (TB 153), and an earlier
-            // autosave can carry the same ID, hence keys plus IDs.
+            // intended folder. An earlier autosave can carry the same ID, hence
+            // keys plus IDs.
             function folderMessageKeys(folderURI) {
               try {
                 const folder = MailServices.folderLookup.getFolderForURL(folderURI);
@@ -4157,7 +4208,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               });
             }
 
-            function sendMessageDirectlyUnreleased(composeFields, identity, attachDescs, originalMsgURI, compType, deliverMode, bodyType, msgToReplace) {
+            function sendMessageDirectlyUnreleased(composeFields, identity, attachDescs, originalMsgURI, compType, deliverMode, bodyType) {
               if (!identity) {
                 return Promise.resolve({ error: "No identity available for direct send" });
               }
@@ -4332,9 +4383,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                       timer.cancel();
                       if (Components.isSuccessCode(status)) {
                         // Status 0 does not prove the copy (STORED MESSAGE CONFIRMATION).
-                        let replacedId = null;
-                        try { replacedId = msgToReplace?.messageId; } catch { /* header gone */ }
-                        confirmMessageStored(copyTarget?.folderURI, [copyTarget?.messageId, replacedId], copyTarget?.knownKeys)
+                        confirmMessageStored(copyTarget?.folderURI, [copyTarget?.messageId], copyTarget?.knownKeys)
                           .catch(() => false)
                           .then(found => settle(found
                             ? { success: true, message: "Saved", operationState: savedState }
@@ -4359,7 +4408,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     false,                          // isDigest
                     false,                          // dontDeliver
                     mode,                           // deliver mode
-                    msgToReplace || null,           // msgToReplace
+                    null,                           // msgToReplace (see removeReplacedDraft)
                     bodyMimeType,                   // body type
                     body,                           // body
                   ];
@@ -7861,19 +7910,37 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             }
             // END ENCRYPTED MESSAGE GUARD
 
-            // BEGIN MESSAGE READ TOOLS
-            // Resolves with Gloda's MIME tree (null when it cannot be built).
+            // BEGIN MIME MESSAGE LOADING
+            // Thunderbird may never answer (e.g. a stalled download), and calls of
+            // other clients wait meanwhile. Reading gives up before the bridge
+            // does after 30 seconds; replies and forwards may take longer there.
+            const MIME_READ_TIMEOUT_MS = 25000;
+            const MIME_QUOTE_TIMEOUT_MS = 60000;
+            const MIME_TIMEOUT_ERROR = "Thunderbird did not finish loading the message in time. Try again later; if it keeps happening, check the connection or restart Thunderbird.";
+
+            // Resolves with Gloda's MIME tree (null when it cannot be built) and
+            // rejects after timeoutMs; an answer after that has no effect.
             // Encrypted parts are decrypted only with the user's opt-in.
-            function loadMimeMessage(msgHdr, allowEncrypted) {
+            async function loadMimeMessage(msgHdr, allowEncrypted, timeoutMs) {
               const { MsgHdrToMimeMessage } = ChromeUtils.importESModule(
                 "resource:///modules/gloda/MimeMessage.sys.mjs"
               );
-              return new Promise(resolve => {
-                MsgHdrToMimeMessage(msgHdr, null, (_msgHdr, mimeMsg) => resolve(mimeMsg), true, {
-                  examineEncryptedParts: allowEncrypted,
+              const { setTimeout, clearTimeout } = ChromeUtils.importESModule("resource://gre/modules/Timer.sys.mjs");
+              let timer;
+              try {
+                return await new Promise((resolve, reject) => {
+                  timer = setTimeout(() => reject(new Error(MIME_TIMEOUT_ERROR)), timeoutMs);
+                  MsgHdrToMimeMessage(msgHdr, null, (_msgHdr, mimeMsg) => resolve(mimeMsg), true, {
+                    examineEncryptedParts: allowEncrypted,
+                  });
                 });
-              });
+              } finally {
+                clearTimeout(timer);
+              }
             }
+            // END MIME MESSAGE LOADING
+
+            // BEGIN MESSAGE READ TOOLS
 
             /**
              * Reads one message: access decision, then raw source or body with
@@ -7889,7 +7956,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 }
                 const { msgHdr } = found;
                 const allowEncrypted = isPrivacyOptInEnabled(PREF_ALLOW_ENCRYPTED_MESSAGES);
-                const mimeMsg = await loadMimeMessage(msgHdr, allowEncrypted);
+                const mimeMsg = await loadMimeMessage(msgHdr, allowEncrypted, MIME_READ_TIMEOUT_MS);
                 if (!mimeMsg) return { error: "Could not parse message" };
 
                 const encryptionState = allowEncrypted ? "clear" : classifyMimeMessageEncryption(mimeMsg);
@@ -7938,6 +8005,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 // Last, so checks and image order above see the whole body.
                 return Core.bodyWindow.applyBodyWindow(response, bodyWindow);
               } catch (e) {
+                if (e?.message === MIME_TIMEOUT_ERROR) return { error: MIME_TIMEOUT_ERROR };
                 console.error("thunderbird-mcp: getMessage failed:", e);
                 return { error: "Failed to get message" };
               }
@@ -8680,6 +8748,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               if (bodyWindow.error) return { error: bodyWindow.error };
 
               const results = [];
+              let stalled = false;
               for (let i = 0; i < messages.length; i++) {
                 const ref = messages[i];
                 if (!ref || typeof ref !== "object" || Array.isArray(ref)) {
@@ -8708,6 +8777,12 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   continue;
                 }
 
+                // Waiting for each further message could take minutes.
+                if (stalled) {
+                  results.push({ index: i, messageId, folderPath, error: "Not read: Thunderbird did not finish loading an earlier message of this call. Request the remaining messages again." });
+                  continue;
+                }
+
                 const result = await getMessage(
                   messageId,
                   folderPath,
@@ -8717,6 +8792,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   false,
                   maxBodyChars
                 );
+                stalled = result.error === MIME_TIMEOUT_ERROR;
                 results.push({ index: i, messageId, folderPath, ...result });
               }
 
@@ -8847,14 +8923,37 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
              * resolved by Thunderbird from the identity's draft-folder pref.
              *
              * With replaceMessageId set, the named draft is REPLACED rather than
-             * a second one added: the resolved header goes to createAndSendMessage
-             * as msgToReplace, which is what makes Thunderbird drop the original
-             * once the new draft is written. A draft body cannot be edited in
-             * place through this API surface, so without that argument every
-             * correction of a saved draft would accumulate one more copy in the
-             * Drafts folder, and the caller has no way to remove the stale one.
+             * a second one added: the new draft is saved first, and the old one is
+             * deleted once the new one is confirmed in the folder. A draft body
+             * cannot be edited in place through this API surface, so without that
+             * argument every correction of a saved draft would accumulate one more
+             * copy in the Drafts folder.
              */
             // BEGIN SAVE DRAFT TOOL
+            // Deletes the draft a new one replaces, as Thunderbird's compose window
+            // does (nsMsgCompose RemoveDraftOrTemplate). createAndSendMessage's
+            // msgToReplace is not used: in local folders it keeps the old draft
+            // and gives the new one the old one's ID and subject (TB 159).
+            // Returns whether the old draft is gone.
+            function removeReplacedDraft(folder, messageKey, messageId) {
+              const IMAP_DELETED = 0x00200000; // nsMsgMessageFlags.IMAPDeleted
+              const current = () => {
+                const db = folder.msgDatabase;
+                if (!db.containsKey(messageKey)) return null;
+                const hdr = db.getMsgHdrForKey(messageKey);
+                return hdr.messageId === messageId && !(hdr.flags & IMAP_DELETED) ? hdr : null;
+              };
+              try {
+                const hdr = current();
+                // deleteStorage, not a move to Trash; no undo entry.
+                if (hdr) folder.deleteMessages([hdr], null, true, false, null, false);
+                return !current();
+              } catch (e) {
+                console.error("thunderbird-mcp: could not delete the replaced draft:", e);
+                return false;
+              }
+            }
+
             function saveDraft(to, subject, body, cc, bcc, isHtml, from, attachments, inReplyTo, references, replaceMessageId, replaceFolderPath, includeSignature) {
               try {
                 if (inReplyTo !== undefined && !isValidMessageIdList(inReplyTo, 1)) {
@@ -8888,7 +8987,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 // unresolvable id must fail the whole call, never silently fall
                 // back to appending a second draft -- that failure mode is
                 // indistinguishable from success at the call site.
-                let msgToReplace = null;
+                let replaced = null;
                 let replaceFolder = null;
                 if (replaceMessageId) {
                   // findMessage is folder-scoped; without a folder the lookup
@@ -8910,7 +9009,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   if (!isDrafts) {
                     return { error: "replaceMessageId must name a message in an accessible folder with the Drafts flag" };
                   }
-                  msgToReplace = found.msgHdr;
+                  replaced = { messageKey: found.msgHdr.messageKey, messageId: found.msgHdr.messageId };
                   replaceFolder = sourceFolder;
                 }
 
@@ -8925,7 +9024,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 // Thunderbird saves into the identity's configured Drafts folder,
                 // which may belong to another (restricted) account. Authorize
                 // that real destination before every save, new or replacement.
-                const draftAction = msgToReplace ? "replace draft" : "save draft";
+                const draftAction = replaced ? "replace draft" : "save draft";
                 const draftURI = getIdentityDraftFolderURI(msgComposeParams.identity);
                 if (!draftURI) return { error: `Cannot ${draftAction}: the selected identity has no configured Drafts folder` };
                 let destination;
@@ -8937,7 +9036,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 if (!destinationIsDrafts) {
                   return { error: `Cannot ${draftAction}: the selected identity's Drafts destination is not a folder with the Drafts flag` };
                 }
-                if (msgToReplace && destination.folder.URI !== replaceFolder.URI) {
+                if (replaced && destination.folder.URI !== replaceFolder.URI) {
                   return { error: "Cannot replace draft outside the selected identity's configured Drafts folder; select the matching from identity" };
                 }
                 const draftPeriodic = draftFolderPeriodicRestriction(destination.folder);
@@ -8949,7 +9048,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 // compose window never runs and never inserts the signature --
                 // we have to append it ourselves. A fetched draft normally has
                 // its signature already, so replacements default to preserving it.
-                composeFields.body = buildBodyWithSignature(body, msgComposeParams.identity, useHtml, isHtml, includeSignature ?? !msgToReplace);
+                composeFields.body = buildBodyWithSignature(body, msgComposeParams.identity, useHtml, isHtml, includeSignature ?? !replaced);
 
                 const { descs: fileDescs } = filePathsToAttachDescs(attachments);
 
@@ -8960,12 +9059,12 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   null,
                   msgComposeParams.type,
                   Ci.nsIMsgCompDeliverMode.SaveAsDraft,
-                  useHtml ? "text/html" : "text/plain",
-                  msgToReplace
+                  useHtml ? "text/html" : "text/plain"
                 ).then(result => {
                   if (result.success) {
-                    let msg = msgToReplace ? "Draft replaced" : "Draft saved";
-                    result.message = msg;
+                    if (!replaced) result.message = "Draft saved";
+                    else if (removeReplacedDraft(replaceFolder, replaced.messageKey, replaced.messageId)) result.message = "Draft replaced";
+                    else result.message = "New draft saved, but the old draft could not be deleted and is still in the Drafts folder. Do not save again; delete the old draft.";
 
                     // Thunderbird can populate the identity's folder during save.
                     // Report it only if accessible; lookup errors may contain a
@@ -9059,11 +9158,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 
 	                  if (skipReview || saveAsDraft) {
 	                    const allowEncrypted = isPrivacyOptInEnabled(PREF_ALLOW_ENCRYPTED_MESSAGES);
-	                    const { MsgHdrToMimeMessage } = ChromeUtils.importESModule(
-	                      "resource:///modules/gloda/MimeMessage.sys.mjs"
-                      );
-
-	                    MsgHdrToMimeMessage(msgHdr, null, (aMsgHdr, aMimeMsg) => {
+	                    loadMimeMessage(msgHdr, allowEncrypted, MIME_QUOTE_TIMEOUT_MS).then((aMimeMsg) => {
 	                      try {
 	                        const quoted = getDirectQuoteContent(msgHdr, aMimeMsg, allowEncrypted);
 	                        if (!quoted) {
@@ -9080,17 +9175,16 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 	                        }
 	                        const originalBody = quoted.body;
 
-	                        if (replyAll) {
-	                          composeFields.to = to || msgHdr.author;
-	                          if (cc) {
-	                            composeFields.cc = cc;
-	                          } else {
-	                            const replyAllCc = getReplyAllCcRecipients(msgHdr, folder);
-	                            if (replyAllCc) composeFields.cc = replyAllCc;
-	                          }
+	                        const recipients = getDirectReplyRecipients(msgHdr, aMimeMsg, folder, replyAll);
+	                        composeFields.to = to || recipients.to;
+	                        if (cc) {
+	                          composeFields.cc = cc;
 	                        } else {
-	                          composeFields.to = to || msgHdr.author;
-	                          if (cc) composeFields.cc = cc;
+	                          // Nobody gets the reply twice.
+	                          const toEmails = new Set(splitAddressHeader(composeFields.to).map(extractAddressEmail));
+	                          const replyCc = splitAddressHeader(recipients.cc).map(r => r.trim())
+	                            .filter(r => r && !toEmails.has(extractAddressEmail(r))).join(", ");
+	                          if (replyCc) composeFields.cc = replyCc;
 	                        }
 
 	                        composeFields.bcc = bcc || "";
@@ -9146,7 +9240,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 	                      } catch (e) {
 	                        resolve({ error: e.toString() });
 	                      }
-	                    }, true, { examineEncryptedParts: allowEncrypted });
+	                    }, e => resolve({ error: e.toString() }));
 	                    return;
 	                  }
 
@@ -9254,11 +9348,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 
                   if (skipReview) {
                     const allowEncrypted = isPrivacyOptInEnabled(PREF_ALLOW_ENCRYPTED_MESSAGES);
-                    const { MsgHdrToMimeMessage } = ChromeUtils.importESModule(
-                      "resource:///modules/gloda/MimeMessage.sys.mjs"
-                    );
-
-                    MsgHdrToMimeMessage(msgHdr, null, (aMsgHdr, aMimeMsg) => {
+                    loadMimeMessage(msgHdr, allowEncrypted, MIME_QUOTE_TIMEOUT_MS).then((aMimeMsg) => {
                       try {
                         const quoted = getDirectQuoteContent(msgHdr, aMimeMsg, allowEncrypted);
                         if (!quoted) {
@@ -9367,7 +9457,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                       } catch (e) {
                         resolve({ error: e.toString() });
                       }
-                    }, true, { examineEncryptedParts: allowEncrypted });
+                    }, e => resolve({ error: e.toString() }));
                     return;
                   }
 

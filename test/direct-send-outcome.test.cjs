@@ -67,7 +67,15 @@ function loadSend(options = {}) {
     },
     ChromeUtils: {
       generateQI: () => () => {},
-      importESModule: () => ({ MsgHdrToMimeMessage: (msg, _listener, callback) => callback(msg, {}) }),
+      importESModule: () => ({
+        MsgHdrToMimeMessage(msg, _listener, callback) {
+          state.mimeCallback = () => callback(msg, {});
+          if (!options.mimeStalls) state.mimeCallback();
+        },
+        // Fires at once where a test lets the loading stall.
+        setTimeout: (callback, ms) => { state.mimeTimeout = ms; if (options.mimeStalls) queueMicrotask(callback); return 1; },
+        clearTimeout: () => {},
+      }),
     },
     Components: { isSuccessCode: status => status === 0 },
     MailServices: {
@@ -112,6 +120,9 @@ function loadSend(options = {}) {
     resolveComposeFormat: () => ({ useHtml: false, format: 0 }),
     PREF_ALLOW_ENCRYPTED_MESSAGES: "encrypted",
     isPrivacyOptInEnabled: () => false,
+    getDirectReplyRecipients: () => ({ to: "author@example.test", cc: "" }),
+    splitAddressHeader: header => [header],
+    extractAddressEmail: address => address,
     getDirectQuoteContent: () => (options.encryptedOriginal ? { encrypted: true } : { body: "Original body" }),
     ENCRYPTED_QUOTE_ERROR: "Not sent: the original message is encrypted",
   };
@@ -121,6 +132,7 @@ function loadSend(options = {}) {
   vm.createContext(sandbox);
   vm.runInContext([
     source.slice(dispositionStart, dispositionEnd), snippet("DIRECT SEND HELPER"),
+    snippet("MIME MESSAGE LOADING"),
     snippet("REPLY TOOL"), snippet("FORWARD TOOL"),
   ].join("\n"), sandbox);
   return {
@@ -289,6 +301,7 @@ describe("reply and forward dispositions follow the SMTP result", () => {
     it(`marks ${tool} only after SMTP success`, async () => {
       const h = loadSend();
       const result = h.start(tool);
+      await new Promise(resolve => setImmediate(resolve));
       h.state.deliveryStarted();
       h.state.listener.onStopCopy(0);
       await assertPending(h);
@@ -303,6 +316,7 @@ describe("reply and forward dispositions follow the SMTP result", () => {
       it(`does not mark ${tool} on ${label}, including late SMTP completion`, async () => {
         const h = loadSend();
         const result = h.start(tool);
+        await new Promise(resolve => setImmediate(resolve));
         h.state.listener.onStopCopy(0);
         trigger(h);
         assert.match((await result).error, pattern);
@@ -313,6 +327,16 @@ describe("reply and forward dispositions follow the SMTP result", () => {
         assert.equal(h.state.result.success, undefined);
       });
     }
+    it(`sends no ${tool} when the original loads too late`, async () => {
+      const h = loadSend({ mimeStalls: true });
+      const result = await h.start(tool);
+      assert.match(result.error, /did not finish loading the message in time/);
+      assert.ok(h.state.mimeTimeout <= 60000, "other clients wait meanwhile");
+      h.state.mimeCallback();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(h.state.calls.length, 0);
+      assert.equal(h.state.dispositions.length, 0);
+    });
     it(`keeps the skipReview block ahead of ${tool} delivery`, async () => {
       const h = loadSend({ blocked: true });
       assert.match((await h.start(tool)).error, /blocks skipReview/);
@@ -467,7 +491,7 @@ describe("saved drafts must be found in their folder (Stage 5 review round 2)", 
     assert.equal(value.operationState, "completed");
     assert.deepEqual({ ...h.state.confirmations[0] }, {
       folderURI: "imap://user@example.test/Drafts",
-      messageIds: ["<d1@example.test>", undefined],
+      messageIds: ["<d1@example.test>"],
       knownKeys: ["known:imap://user@example.test/Drafts"],
     }, "keys of the intended folder, taken before the copy");
   });

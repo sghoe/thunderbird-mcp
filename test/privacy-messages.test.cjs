@@ -45,7 +45,11 @@ function loadMessageTools({ mime = { contentType: "text/plain", body: "visible" 
         if (mimeError) throw mimeError;
         callback(msgHdr, mime);
       },
+      setTimeout, clearTimeout,
     }) },
+    getDirectReplyRecipients: () => ({ to: hdr.author, cc: "" }),
+    splitAddressHeader: header => [header],
+    extractAddressEmail: address => address,
     findMessage: () => ({ msgHdr: hdr, folder }),
     Core,
     // The message's own service: attachment bytes come only from its part URLs.
@@ -78,7 +82,7 @@ function loadMessageTools({ mime = { contentType: "text/plain", body: "visible" 
     snippet("RAW MIME ATTACHMENT HELPERS"), snippet("INLINE IMAGE CONTENT HELPERS"),
     snippet("INLINE ATTACHMENT BASE64 HELPERS"), snippet("ENCRYPTED MESSAGE GUARD"),
     snippet("ATTACHMENT EXPORT DIRECTORY"),
-    snippet("MESSAGE READ TOOLS"), snippet("REPLY TOOL"), snippet("FORWARD TOOL"),
+    snippet("MIME MESSAGE LOADING"), snippet("MESSAGE READ TOOLS"), snippet("REPLY TOOL"), snippet("FORWARD TOOL"),
   ].join("\n"), sandbox);
   // The production stream reader is loaded with its helper block; serve the fixture instead.
   sandbox.readMessageStreamFully = () => raw;
@@ -2152,8 +2156,10 @@ describe("Clear-signed mail with the encrypted-message preference off", () => {
 
   it("never requests decryption from Gloda while the preference is off", () => {
     const values = [...source.matchAll(/examineEncryptedParts\s*:\s*([^\s},]+)/g)].map(match => match[1]);
-    assert.equal(values.length, 3);
-    for (const value of values) assert.equal(value, "allowEncrypted");
+    assert.deepEqual(values, ["allowEncrypted"]);
+    // Every caller goes through the one loader with the user's opt-in.
+    const loads = [...source.matchAll(/(?<!function )loadMimeMessage\(msgHdr, (\w+), /g)].map(match => match[1]);
+    assert.deepEqual(loads, ["allowEncrypted", "allowEncrypted", "allowEncrypted"]);
   });
 });
 

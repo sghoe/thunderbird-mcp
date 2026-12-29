@@ -244,7 +244,7 @@ export function buildTools({ getMessagesLimit, maxAttachments, phoneTypes, addre
     inputSchema: {
       type: "object",
       properties: {
-        replaceMessageId: { type: "string", minLength: 1, description: "Message ID of an existing draft to REPLACE (from searchMessages). The new draft carries the full content given here -- nothing is merged from the old one, so pass every field you want kept. Omit to create a new draft." },
+        replaceMessageId: { type: "string", minLength: 1, description: "Message ID of an existing draft to REPLACE (from searchMessages). The new draft carries the full content given here -- nothing is merged from the old one, so pass every field you want kept. The old draft is deleted once the new one is stored; the new one has its own message ID. Omit to create a new draft." },
         replaceFolderPath: { type: "string", minLength: 1, description: "Folder URI holding the draft named by replaceMessageId (from searchMessages). Required with replaceMessageId. Must be accessible under account restrictions, carry the Drafts flag, and match the selected identity's configured drafts folder; other folders are rejected." },
         to: { type: "string", description: "Recipient email address(es), comma-separated. Optional -- a draft can have no recipient." },
         subject: { type: "string", description: "Email subject line (optional)" },
@@ -508,7 +508,7 @@ export function buildTools({ getMessagesLimit, maxAttachments, phoneTypes, addre
         body: { type: "string", description: "Reply body text" },
         replyAll: { type: "boolean", description: "Reply to all recipients (default: false)" },
         isHtml: { type: "boolean", description: "Set to true if body contains HTML markup (default: false)" },
-        to: { type: "string", description: "Override recipient email (default: original sender)" },
+        to: { type: "string", description: "Override recipient email (default: as in Thunderbird, Reply-To if the message has one, otherwise the sender)" },
         cc: { type: "string", description: "CC recipients (comma-separated)" },
         bcc: { type: "string", description: "BCC recipients (comma-separated)" },
         from: { type: "string", description: "Sender identity (email address or identity ID from listAccounts)" },

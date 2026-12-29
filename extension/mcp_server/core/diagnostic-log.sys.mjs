@@ -141,6 +141,7 @@ export const ERROR_CATEGORIES = Object.freeze([
   "Not permitted",
   "Not permitted for client",
   "Not permitted for this client",
+  "Not read",
   "Not sent",
   "Privacy settings must be booleans",
   "Recurrence rule cannot combine COUNT and UNTIL",

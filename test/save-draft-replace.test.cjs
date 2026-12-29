@@ -27,13 +27,23 @@ function snippet(name) {
 }
 
 function loadDraftTools(options = {}) {
-  const calls = { finds: [], accessible: [], flags: [], sends: [], attachments: [], bodies: [], timerCancels: 0 };
+  const calls = { finds: [], accessible: [], flags: [], sends: [], attachments: [], bodies: [], deletes: [], timerCancels: 0 };
   const folder = options.folder || {
     URI: DRAFTS_URI,
+    msgDatabase: {
+      containsKey: key => key === 7 && !calls.gone,
+      getMsgHdrForKey: () => (options.keyReused ? { messageId: "other", flags: 0 } : hdr),
+    },
+    deleteMessages(...args) {
+      calls.deletes.push({ args, savesBefore: calls.sends.length });
+      if (options.deleteThrows) throw new Error("folder is busy");
+      if (options.imapMarks) hdr.flags = 0x00200000;
+      else if (!options.deleteIgnored) calls.gone = true;
+    },
     getFlag(flag) { calls.flags.push(flag); return options.draftsFlag !== false; },
   };
   const hdr = {
-    messageId: "old-draft-id", subject: "Old subject", recipients: "old@example.test",
+    messageKey: 7, flags: 0, messageId: "old-draft-id", subject: "Old subject", recipients: "old@example.test",
     folder: Object.hasOwn(options, "headerFolder") ? options.headerFolder : folder,
   };
   const identity = Object.hasOwn(options, "identity") ? options.identity : {
@@ -103,7 +113,7 @@ function loadDraftTools(options = {}) {
     activeClient: null,
     queuedSaveRestriction: () => null,
     folderMessageKeys: () => new Set(),
-    confirmMessageStored: async () => true,
+    confirmMessageStored: async () => options.stored !== false,
     UNCONFIRMED_SAVE_ERROR: "unconfirmed",
   };
   vm.createContext(sandbox);
@@ -130,7 +140,7 @@ function assertNoComposeSideEffects(calls) {
 
 describe("saveDraft replacement", () => {
   for (const legacy of [false, true]) {
-    it(`passes only an accessible identity Drafts header to send slot 8, legacy=${legacy}`, async () => {
+    it(`saves a new draft, then deletes the old one, legacy=${legacy}`, async () => {
       const { save, calls, hdr, identity } = loadDraftTools({ legacy });
       const result = await save({ from: "sender@example.test" });
       assert.equal(result.success, true);
@@ -147,7 +157,13 @@ describe("saveDraft replacement", () => {
       assert.equal(args[1], identity);
       assert.equal(args[2], "account-1");
       assert.equal(args[6], Ci.nsIMsgCompDeliverMode.SaveAsDraft);
-      assert.equal(args[7], hdr);
+      // msgToReplace would keep the old draft in local folders (audit B3).
+      assert.equal(args[7], null);
+      assert.equal(calls.deletes.length, 1);
+      assert.equal(calls.deletes[0].savesBefore, calls.sends.length);
+      assert.equal(calls.deletes[0].args[0][0], hdr);
+      // Deleted for good, not moved to Trash; no window, listener or undo.
+      assert.deepEqual(calls.deletes[0].args.slice(1), [null, true, false, null, false]);
       assert.equal(args[8], "text/plain");
       assert.equal(args[9], "New body");
       assert.equal(args.at(-1), Ci.nsIMsgCompType.Draft);
@@ -195,8 +211,37 @@ describe("saveDraft replacement", () => {
     assert.equal(result.message, "Draft saved");
     assert.equal(calls.finds.length, 0);
     assert.equal(calls.sends[0][7], null);
+    assert.equal(calls.deletes.length, 0);
     assert.equal(calls.sends[0].at(-1), Ci.nsIMsgCompType.New);
     assert.equal(calls.bodies[0].includeSignature, true);
+  });
+
+  it("keeps the old draft when the new one could not be confirmed", async () => {
+    const { save, calls } = loadDraftTools({ stored: false });
+    const result = await save();
+    assert.equal(result.error, "unconfirmed");
+    assert.equal(result.operationState, "unknown");
+    assert.equal(calls.deletes.length, 0);
+  });
+
+  for (const options of [{ deleteThrows: true }, { deleteIgnored: true }]) {
+    it(`says so when the old draft stays (${Object.keys(options)[0]})`, async () => {
+      const { save } = loadDraftTools(options);
+      const result = await save();
+      assert.equal(result.success, true);
+      assert.match(result.message, /^New draft saved, but the old draft could not be deleted/);
+    });
+  }
+
+  it("accepts an old draft that IMAP only marks as deleted", async () => {
+    const { save } = loadDraftTools({ imapMarks: true });
+    assert.equal((await save()).message, "Draft replaced");
+  });
+
+  it("does not delete another message that now has the old draft's key", async () => {
+    const { save, calls } = loadDraftTools({ keyReused: true });
+    assert.equal((await save()).message, "Draft replaced");
+    assert.equal(calls.deletes.length, 0);
   });
 
   it("requires the replacement folder instead of silently appending a new draft", async () => {
@@ -292,9 +337,10 @@ describe("saveDraft replacement", () => {
     assertNoComposeSideEffects(calls);
   });
 
-  it("does not pass a replacement header to Thunderbird after attachment preparation fails", async () => {
+  it("does not save or delete anything after attachment preparation fails", async () => {
     const { save, calls } = loadDraftTools({ attachmentError: "Attachment preparation failed" });
     assert.match((await save()).error, /Attachment preparation failed/);
     assert.equal(calls.sends.length, 0);
+    assert.equal(calls.deletes.length, 0);
   });
 });
