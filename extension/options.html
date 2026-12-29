@@ -256,6 +256,22 @@
 </div>
 
 <div class="section">
+  <h2>Exported Attachments</h2>
+  <p class="mode-note">
+    Attachments saved for MCP clients (<code>saveAttachments</code>) stay in this folder until you
+    delete them. Files a client copied elsewhere are not affected.
+  </p>
+  <div>
+    <span class="info-label">Folder:</span>
+    <span id="attachmentExportInfo" class="info-value">--</span>
+  </div>
+  <div class="save-row">
+    <button id="deleteAttachmentExportsBtn" type="button" disabled>Delete exports</button>
+    <span id="attachmentExportStatus" class="save-status"></span>
+  </div>
+</div>
+
+<div class="section">
   <h2>Account Access</h2>
   <p class="mode-note">
     Select which accounts the MCP server can access. Saving a changed selection with all accounts
@@ -344,7 +360,7 @@
     <button id="removeAllClientsBtn">Remove all clients</button>
   </p>
   <ul id="clientList" class="account-list"></ul>
-  <h3>Pair a new client</h3>
+  <h3 id="clientFormTitle">Pair a new client</h3>
   <div class="token-row">
     <label for="clientName">Name:</label>
     <input type="text" id="clientName" maxlength="64" autocomplete="off" spellcheck="false">
@@ -362,6 +378,7 @@
   </ul>
   <div class="save-row">
     <button id="createClientBtn">Pair client</button>
+    <button id="cancelEditClientBtn" type="button" hidden>Cancel</button>
     <span id="clientStatus" class="save-status"></span>
   </div>
   <div id="clientTokenBox" hidden>

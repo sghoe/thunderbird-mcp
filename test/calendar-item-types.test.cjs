@@ -59,6 +59,44 @@ describe("calendar item type checks", () => {
   });
 });
 
+describe("deleteTask", () => {
+  const remove = (rt, taskId) => rt.invoke("deleteTask", { taskId, calendarId: "calendar-1" });
+
+  it("deletes a task and reports the request as submitted", async () => {
+    const rt = loadCalendarRuntime();
+    rt.seedTask({ id: "task-9" });
+    const result = await remove(rt, "task-9");
+    assert.equal(result.success, true, result.error);
+    assert.equal(result.deleted, "task-9");
+    assert.equal(result.operationState, "submitted");
+    assert.equal(rt.calls.deletes.length, 1);
+  });
+
+  it("refuses events and unknown IDs", async () => {
+    const rt = loadCalendarRuntime({ blockSkipReview: false });
+    rt.seedEvent({ id: "meeting-1" });
+    assert.match((await remove(rt, "meeting-1")).error, /not a task/);
+    assert.match((await remove(rt, "gone")).error, /Task not found/);
+    assert.equal(rt.calls.deletes.length, 0);
+  });
+
+  it("refuses a task with other attendees while Block skipReview is on", async () => {
+    const rt = loadCalendarRuntime();
+    rt.seedTask({ id: "assigned", attendees: [rt.makeAttendee(OTHER)] });
+    assert.match((await remove(rt, "assigned")).error, /attendee|review/i);
+    assert.equal(rt.calls.deletes.length, 0);
+  });
+
+  it("reports an unknown outcome when the provider fails", async () => {
+    const rt = loadCalendarRuntime();
+    rt.seedTask({ id: "task-9" });
+    rt.calendar.deleteItem = async () => { throw new Error("CalDAV request timed out"); };
+    const result = await remove(rt, "task-9");
+    assert.match(result.error, /timed out/);
+    assert.equal(result.operationState, "unknown");
+  });
+});
+
 describe("attendee-bearing tasks follow the meeting guard", () => {
   for (const [label, options] of [["default", {}], ["enabled", { blockSkipReview: true }], ["unreadable", { unreadableSkipReview: true }]]) {
     it(`refuses updates of a task with other attendees while Block skipReview is ${label}`, async () => {

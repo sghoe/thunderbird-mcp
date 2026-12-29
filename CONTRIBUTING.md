@@ -25,4 +25,4 @@ For Experiment API changes, follow the existing marker + `node:vm` tests that ex
 
 ## Bugs and security
 
-Use the bug report form for reproducible failures; remove tokens and private mail data from logs. Report security issues through [GitHub private vulnerability reporting](https://github.com/TKasperczyk/thunderbird-mcp/security/advisories/new), as described in [SECURITY.md](SECURITY.md), rather than a public issue.
+Use the bug report form for reproducible failures; remove tokens and private mail data from logs. Report security issues through [GitHub private vulnerability reporting](https://github.com/sghoe/thunderbird-mcp/security/advisories/new), as described in [SECURITY.md](SECURITY.md), rather than a public issue.

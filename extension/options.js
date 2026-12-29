@@ -27,6 +27,8 @@ const clientAccountList = document.getElementById("clientAccountList");
 const clientCalendarsCheckbox = document.getElementById("clientCalendars");
 const clientAddressBooksCheckbox = document.getElementById("clientAddressBooks");
 const createClientBtn = document.getElementById("createClientBtn");
+const cancelEditClientBtn = document.getElementById("cancelEditClientBtn");
+const clientFormTitle = document.getElementById("clientFormTitle");
 const clientStatus = document.getElementById("clientStatus");
 const clientTokenBox = document.getElementById("clientTokenBox");
 const clientTokenInput = document.getElementById("clientToken");
@@ -69,6 +71,40 @@ function validateGetMessagesLimitInput() {
   return value;
 }
 // END OPTIONS ACCESS STATE
+
+// BEGIN OPTIONS CONFIRMATION
+// Two clicks for actions that cannot be undone: the first one changes the
+// label, the second one runs the action. Leaving the button resets it, and
+// the second click of a double-click does not count. An action that returns
+// true leaves the button disabled.
+function onConfirmedClick(button, question, action, onError) {
+  const label = button.textContent;
+  let armed = false;
+  const reset = () => {
+    armed = false;
+    button.textContent = label;
+  };
+  button.addEventListener("blur", reset);
+  button.addEventListener("click", async (event) => {
+    if (event?.detail > 1) return;
+    if (!armed) {
+      armed = true;
+      button.textContent = question;
+      button.focus(); // macOS does not focus a clicked button; blur resets it
+      return;
+    }
+    reset();
+    button.disabled = true;
+    let stayDisabled;
+    try {
+      stayDisabled = await action();
+    } catch (e) {
+      onError("Error: " + e.message, true);
+    }
+    button.disabled = stayDisabled === true;
+  });
+}
+// END OPTIONS CONFIRMATION
 
 // BEGIN OPTIONS SERVER STATUS
 const retryServerBtn = document.getElementById("retryServerBtn");
@@ -138,6 +174,8 @@ retryServerBtn.addEventListener("click", async () => {
 // Pairing happens only here, in the trusted options page. Names come from
 // the user and account names from Thunderbird; both are inserted as text.
 let clientCatalogue = { capabilities: [], profiles: {}, accounts: [] };
+// The client whose settings the form changes; null while pairing a new one.
+let editedClient = null;
 
 // Result of revoking clients: registered Forward/Reply rules that were
 // disabled, and rules that need the user's decision.
@@ -191,6 +229,45 @@ function showClientToken(token) {
   clientTokenBox.hidden = false;
 }
 
+function setChecked(list, values) {
+  for (const box of list.querySelectorAll("input[type=checkbox]")) box.checked = values.includes(box.value);
+}
+
+function profileMatches(client) {
+  const granted = clientCatalogue.profiles[client.profile];
+  return !!granted && granted.length === client.capabilities.length &&
+    granted.every(capability => client.capabilities.includes(capability));
+}
+
+function clientFormSettings() {
+  return {
+    name: clientNameInput.value,
+    profile: clientProfileSelect.value,
+    capabilities: checkedValues(clientCapabilityList),
+    accounts: checkedValues(clientAccountList),
+    calendars: clientCalendarsCheckbox.checked,
+    addressBooks: clientAddressBooksCheckbox.checked,
+  };
+}
+
+// Fills the form for one client, or empties it for pairing (null). `values`
+// are shown instead of the client's stored settings.
+function showClientForm(client, values = null) {
+  editedClient = client;
+  clientFormTitle.textContent = client ? `Change "${client.name}"` : "Pair a new client";
+  createClientBtn.textContent = client ? "Save changes" : "Pair client";
+  cancelEditClientBtn.hidden = !client;
+  // Rights that differ from the profile (e.g. after an update) are custom.
+  const shown = values || (client && { ...client, profile: profileMatches(client) ? client.profile : "custom" });
+  clientNameInput.value = shown ? shown.name : "";
+  clientProfileSelect.value = shown ? shown.profile : "none";
+  setChecked(clientCapabilityList, shown ? shown.capabilities : []);
+  applyProfileSelection();
+  setChecked(clientAccountList, shown ? shown.accounts : []);
+  clientCalendarsCheckbox.checked = !!shown?.calendars;
+  clientAddressBooksCheckbox.checked = !!shown?.addressBooks;
+}
+
 function renderClients(clients) {
   clientList.replaceChildren();
   if (!clients.length) {
@@ -207,31 +284,41 @@ function renderClients(clients) {
     const accounts = client.accounts.length ? client.accounts.join(", ") : "none";
     details.textContent = ` — log ID ${client.id.slice(0, 8)}; ${client.profile}; ${client.capabilities.length} capabilities; accounts: ${accounts}` +
       `${client.calendars ? "; calendars" : ""}${client.addressBooks ? "; address books" : ""}`;
+    const edit = document.createElement("button");
+    edit.textContent = "Edit";
+    edit.addEventListener("click", () => {
+      setClientStatus("");
+      showClientForm(client);
+      clientFormTitle.scrollIntoView();
+      clientNameInput.focus();
+    });
     const rotate = document.createElement("button");
     rotate.textContent = "New token";
-    rotate.addEventListener("click", async () => {
+    onConfirmedClick(rotate, "Replace the token?", async () => {
       const result = await browser.mcpServer.rotateClientToken(client.id);
       if (result.error) return setClientStatus(result.error, true);
       showClientToken(result.token);
       setClientStatus(`New token for "${client.name}"; the old one no longer works.`);
-    });
+    }, setClientStatus);
     const revoke = document.createElement("button");
     revoke.textContent = "Revoke";
-    revoke.addEventListener("click", async () => {
+    onConfirmedClick(revoke, "Really revoke?", async () => {
       const result = await browser.mcpServer.deleteClient(client.id);
       if (result.error) return setClientStatus(result.error, true);
       setClientStatus(`Revoked "${client.name}".${describeFilterRevocation(result.filters)}`, !!result.filters?.conflicts?.length);
       await loadAuthenticationConfig();
-    });
-    li.append(title, details, " ", rotate, " ", revoke);
+    }, setClientStatus);
+    li.append(title, details, " ", edit, " ", rotate, " ", revoke);
     clientList.append(li);
   }
 }
 
 // Kept under this name: the server status Retry button refreshes it.
+// Keeps what is entered in the form, unless the edited client is gone.
 async function loadAuthenticationConfig() {
   try {
     const data = await browser.mcpServer.listClients();
+    const entered = clientCatalogue.capabilities.length ? clientFormSettings() : null;
     clientCatalogue = data;
     clientRegistryError.hidden = !data.corrupt;
     renderClients(data.clients || []);
@@ -242,12 +329,13 @@ async function loadAuthenticationConfig() {
       option.textContent = name;
       clientProfileSelect.append(option);
     }
-    clientProfileSelect.value = "none";
     clientCapabilityList.replaceChildren();
     for (const cap of data.capabilities) checkboxItem(clientCapabilityList, cap.id, `${cap.description} (${cap.id})`);
     clientAccountList.replaceChildren();
     for (const account of data.accounts) checkboxItem(clientAccountList, account.id, account.name);
-    applyProfileSelection();
+    const known = !editedClient || (data.clients || []).some(client => client.id === editedClient.id);
+    if (!known) editedClient = null;
+    showClientForm(editedClient, known ? entered : null);
   } catch (e) {
     setClientStatus("Error loading clients: " + e.message, true);
   }
@@ -255,23 +343,28 @@ async function loadAuthenticationConfig() {
 
 clientProfileSelect.addEventListener("change", applyProfileSelection);
 
+cancelEditClientBtn.addEventListener("click", () => {
+  setClientStatus("");
+  showClientForm(null);
+});
+
 createClientBtn.addEventListener("click", async () => {
   createClientBtn.disabled = true;
   try {
-    const result = await browser.mcpServer.createClient({
-      name: clientNameInput.value.trim(),
-      profile: clientProfileSelect.value,
-      capabilities: checkedValues(clientCapabilityList),
-      accounts: checkedValues(clientAccountList),
-      calendars: clientCalendarsCheckbox.checked,
-      addressBooks: clientAddressBooksCheckbox.checked,
-    });
+    const settings = { ...clientFormSettings(), name: clientNameInput.value.trim() };
+    const result = editedClient
+      ? await browser.mcpServer.updateClient(editedClient.id, settings)
+      : await browser.mcpServer.createClient(settings);
     if (result.error) {
       setClientStatus(result.error, true);
     } else {
-      showClientToken(result.token);
-      setClientStatus(`Paired "${result.client.name}".`);
-      clientNameInput.value = "";
+      if (result.token) showClientToken(result.token);
+      setClientStatus(
+        result.token ? `Paired "${result.client.name}".`
+          : `Saved "${result.client.name}"; the change applies to its next request.${describeFilterRevocation(result.filters)}`,
+        !!result.filters?.conflicts?.length
+      );
+      showClientForm(null);
       await loadAuthenticationConfig();
     }
   } catch (e) {
@@ -289,12 +382,12 @@ copyClientTokenBtn.addEventListener("click", async () => {
   }
 });
 
-removeAllClientsBtn.addEventListener("click", async () => {
+onConfirmedClick(removeAllClientsBtn, "Really remove all clients?", async () => {
   const result = await browser.mcpServer.removeAllClients();
   if (result.error) return setClientStatus(result.error, true);
   setClientStatus(`All clients removed.${describeFilterRevocation(result.filters)}`, !!result.filters?.conflicts?.length);
   await loadAuthenticationConfig();
-});
+}, setClientStatus);
 // END OPTIONS CLIENTS
 // BEGIN OPTIONS ACCOUNT ACCESS
 async function loadAccountAccess() {
@@ -815,3 +908,42 @@ document.getElementById("clearDiagnosticLogBtn").addEventListener("click", async
 });
 
 loadDiagnosticLog();
+
+// BEGIN OPTIONS ATTACHMENT EXPORTS
+const attachmentExportInfo = document.getElementById("attachmentExportInfo");
+const deleteAttachmentExportsBtn = document.getElementById("deleteAttachmentExportsBtn");
+const attachmentExportStatus = document.getElementById("attachmentExportStatus");
+
+function setAttachmentExportStatus(text, isError = false) {
+  attachmentExportStatus.textContent = text;
+  attachmentExportStatus.className = isError ? "save-status error" : "save-status";
+}
+
+// Returns whether there is nothing to delete.
+async function loadAttachmentExports() {
+  deleteAttachmentExportsBtn.disabled = true;
+  try {
+    const info = await browser.mcpServer.getAttachmentExports();
+    if (info.error) {
+      setAttachmentExportStatus("Error reading exports: " + info.error, true);
+      return true;
+    }
+    attachmentExportInfo.textContent = `${info.path} (${info.count === 1 ? "1 message" : `${info.count} messages`})`;
+    deleteAttachmentExportsBtn.disabled = info.count === 0;
+    return info.count === 0;
+  } catch (e) {
+    setAttachmentExportStatus("Error loading exports: " + e.message, true);
+    return true;
+  }
+}
+
+onConfirmedClick(deleteAttachmentExportsBtn, "Really delete all exports?", async () => {
+  const result = await browser.mcpServer.deleteAttachmentExports();
+  if (result.error) setAttachmentExportStatus(result.error, true);
+  else if (result.failed) setAttachmentExportStatus(`Deleted ${result.deleted}; ${result.failed} could not be deleted (a file may be open).`, true);
+  else setAttachmentExportStatus("Deleted.");
+  return loadAttachmentExports();
+}, setAttachmentExportStatus);
+
+loadAttachmentExports();
+// END OPTIONS ATTACHMENT EXPORTS

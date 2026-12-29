@@ -4,6 +4,7 @@
 // using the same marker-delimited snippets as the existing schema tests.
 
 const vm = require("node:vm");
+const { Core } = require("./core-modules.cjs");
 
 function markedSnippet(source, startMarker, endMarker) {
   const start = source.indexOf(startMarker);
@@ -14,6 +15,7 @@ function markedSnippet(source, startMarker, endMarker) {
 
 function loadBuildTools(source, { getMessagesLimit = 10 } = {}) {
   const sandbox = {
+    Core,
     getConfiguredGetMessagesLimit: () => getMessagesLimit,
     _tempAttachFiles: new Set(),
     _tempFileCounter: 0,
@@ -23,7 +25,6 @@ function loadBuildTools(source, { getMessagesLimit = 10 } = {}) {
   vm.createContext(sandbox);
   vm.runInContext([
     markedSnippet(source, "// BEGIN OUTBOUND ATTACHMENT LIMITS", "// END OUTBOUND ATTACHMENT LIMITS"),
-    markedSnippet(source, "// BEGIN CONTACT FIELD CONSTANTS", "// END CONTACT FIELD CONSTANTS"),
     markedSnippet(source, "// BEGIN FILTER SEARCH TERM HELPERS", "// END FILTER SEARCH TERM HELPERS"),
     markedSnippet(source, "// BEGIN TOOL SCHEMA BUILDER", "// END TOOL SCHEMA BUILDER"),
     "this.buildTools = buildTools;",

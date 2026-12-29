@@ -2,35 +2,9 @@
 
 const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
-const vm = require("node:vm");
+const { Core } = require("./helpers/core-modules.cjs");
 
-function loadRawMimeBodyHelpers() {
-  const apiPath = path.resolve(__dirname, "../extension/mcp_server/api.js");
-  const source = fs.readFileSync(apiPath, "utf8");
-  const startMarker = "// BEGIN RAW MIME PARSING HELPERS";
-  const endMarker = "// END RAW MIME PARSING HELPERS";
-  const start = source.indexOf(startMarker);
-  const end = source.indexOf(endMarker);
-  assert.ok(start >= 0, "raw MIME parsing helper start marker missing");
-  assert.ok(end > start, "raw MIME parsing helper end marker missing");
-
-  const sandbox = {
-    Uint8Array,
-    TextDecoder,
-    atob: globalThis.atob,
-  };
-  vm.createContext(sandbox);
-  vm.runInContext(
-    `${source.slice(start, end)}
-this.extractBodyPartFromRawMime = extractBodyPartFromRawMime;`,
-    sandbox
-  );
-  return sandbox.extractBodyPartFromRawMime;
-}
-
-const extractBodyPartFromRawMime = loadRawMimeBodyHelpers();
+const { extractBodyPartFromRawMime } = Core.rawMime;
 
 function mimePart({
   body,

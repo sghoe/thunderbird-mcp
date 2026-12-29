@@ -1,6 +1,16 @@
 {
   "_comment": "Documented, deliberate contract changes against tools-v0.9.2.json. Keys are dotted schema paths (tool.prop.sub). Every entry needs a reason and a migration note in docs/hardening/migration.md.",
-  "addedProperties": {},
+  "addedTools": {
+    "deleteTask": "Tasks could be created and changed but not deleted; same rights and checks as deleteEvent.",
+    "listTags": "updateMessage and the tag filters expect tag keys, which no tool returned until now."
+  },
+  "addedProperties": {
+    "getMessage.bodyOffset": "Optional: continues a body that maxBodyChars cut off; the default is unchanged.",
+    "getMessage.maxBodyChars": "Optional: limits the returned body text; without it the body is complete as before.",
+    "getMessages.maxBodyChars": "Optional: limits every returned body text; without it bodies are complete as before.",
+    "getRecentMessages.format": "Optional: returns the rows as a compact table; the default stays a list of objects.",
+    "searchMessages.format": "Optional: returns the rows as a compact table; the default stays a list of objects."
+  },
   "removedProperties": {},
   "changedRequired": {}
 }

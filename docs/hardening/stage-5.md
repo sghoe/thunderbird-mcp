@@ -88,8 +88,8 @@ Stage 2 hotfixes stay in force throughout.
   `failed`. Calendar: an error from the provider call itself (e.g. a
   CalDAV timeout) is `unknown`, errors before it are `failed`.
 * Nothing is retried automatically – neither before nor after this change.
-  Protocol-level refusals (invalid arguments, missing capability) remain
-  JSON-RPC errors without a result and never have an effect.
+  Refusals before the call starts (invalid arguments, disabled tool, missing
+  capability) are `failed` and never have an effect.
 * Thunderbird still shows its own alert for a failed direct send
   (upstream behaviour).
 * Native parity treats `operationState` as a documented additive key

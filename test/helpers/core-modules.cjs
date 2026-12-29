@@ -1,12 +1,14 @@
 "use strict";
 
-// The real core modules, in the registry shape api.js builds (`Core`).
-// Snippet sandboxes receive this object; it is filled before any test of the
-// requiring file runs, so production code always calls the shipped modules.
+// The shipped core modules, in the registry shape api.js builds (`Core`).
+// Snippet sandboxes receive this object. Core modules are leaf modules (no
+// imports, see core-boundary.test.cjs, which also imports each one natively),
+// so evaluating their text without the `export` keywords runs the same code,
+// synchronously and on every supported Node version.
 
-const { before } = require("node:test");
+const fs = require("node:fs");
 const path = require("node:path");
-const { pathToFileURL } = require("node:url");
+const vm = require("node:vm");
 
 const CORE_DIR = path.resolve(__dirname, "../../extension/mcp_server/core");
 const MODULES = {
@@ -18,17 +20,32 @@ const MODULES = {
   filterRegistry: "filter-registry",
   operationState: "operation-state",
   diagnosticLog: "diagnostic-log",
+  searchOptions: "search-options",
+  contacts: "contacts",
+  rawMime: "raw-mime",
+  toolSchemas: "tool-schemas",
+  bodyWindow: "body-window",
 };
 
-const Core = {};
-const coreReady = (async () => {
-  for (const [key, file] of Object.entries(MODULES)) {
-    Core[key] = await import(pathToFileURL(path.join(CORE_DIR, `${file}.sys.mjs`)).href);
-  }
-  Object.freeze(Core);
-  return Core;
-})();
+// An expression that evaluates to the module's exports. Line numbers match
+// the file. Also usable inside a real Thunderbird sandbox.
+function coreModuleExpression(file) {
+  const source = fs.readFileSync(path.join(CORE_DIR, `${file}.sys.mjs`), "utf8");
+  const names = [];
+  const body = source.replace(/^export ((?:async )?function|const|let|class) (\w+)/gm, (_, kind, name) => {
+    names.push(name);
+    return `${kind} ${name}`;
+  });
+  if (!names.length || /^export\b/m.test(body)) throw new Error(`Unsupported export syntax in ${file}.sys.mjs`);
+  return `(() => { "use strict"; ${body}\nreturn { ${names.join(", ")} }; })()`;
+}
 
-before(() => coreReady);
+function loadCoreModule(file) {
+  return Object.freeze(vm.runInThisContext(coreModuleExpression(file), { filename: path.join(CORE_DIR, `${file}.sys.mjs`) }));
+}
 
-module.exports = { Core, coreReady, CORE_MODULES: MODULES };
+const Core = Object.freeze(Object.fromEntries(
+  Object.entries(MODULES).map(([key, file]) => [key, loadCoreModule(file)])
+));
+
+module.exports = { Core, coreReady: Promise.resolve(Core), coreModuleExpression, CORE_MODULES: MODULES };

@@ -60,3 +60,21 @@ v0.9.2 (enforced by `test/tool-contract.test.cjs` and the native parity run).
 | Path attachments are copied when the call is made; the review window and the sent mail use that copy | changing the file after the call no longer changes the mail; a file that changes while it is read is refused | attach the final version of the file |
 | Renaming, moving or deleting a folder that a filter rule not created through MCP moves or copies into (or a parent of such a folder) needs `filters.foreign`; it is refused if a rule of an account the client may not use targets it | Thunderbird rewrites those rules' targets; clients paired before Stage 5 lack the capability, and rules created through MCP before Stage 5 are not registered, so such folders are refused for them | grant `filters.foreign` where wanted |
 | Optional diagnostic log (Options > Diagnostic Log), off by default | none unless switched on; then `<profile>/thunderbird-mcp-hardened/diagnostic.log` with entries holding only fixed categories and numbers | switch on to report problems |
+
+## After Stage 6 – usability and results
+
+| Change | Effect for users | Migration |
+|---|---|---|
+| Failed tool calls return a normal result with `isError: true` and `{"error": …}` as text, from the extension and the bridge; previously many were JSON-RPC errors (`-32000`) | clients show the reason to the model instead of a protocol error | scripts: check `result.isError` instead of `error` |
+| A missing or unknown tool name is the JSON-RPC error `-32602`; the bridge uses `-32700` only for input that is not JSON | error codes changed | none for MCP clients |
+| `getRecentMessages` without `folderPath` reads the Inboxes of the accessible accounts (with ordinary subfolders), as its description always said; previously every folder including Sent, Trash and Junk | other folders no longer appear | pass `folderPath` |
+| `searchMessages` and `getRecentMessages` read the newest messages of a folder first (`searchMessages` with `sortOrder: "asc"` the oldest, `searchBody` by relevance); the 10,000-match limit of `getRecentMessages` is gone, its time budget is the same 20 seconds, and Thunderbird stays responsive meanwhile | incomplete results cover the recent messages | none |
+| Unreadable `startDate`/`endDate` and unknown `sortOrder` values are errors; previously they were ignored | a typo no longer returns unfiltered results | send ISO 8601 dates and `asc`/`desc` |
+| An incomplete plain array is followed by a second text block `Incomplete result (truncated): …` | additive; the first block is still the array | none; read only the first block if you parse it |
+| New arguments: `format: "table"` for both searches, `maxBodyChars` for `getMessage`/`getMessages`, `bodyOffset` for `getMessage` | additive | none |
+| New tools `listTags` (needs `mail.metadata`) and `deleteTask` (needs `calendar.read` and `calendar.write`, plus `calendar.schedule` for tasks with other attendees) | clients with these capabilities see two more tools | disable them in the settings page if unwanted |
+| Tool results are compact JSON (no indentation), and `tools/list` also carries each tool's title and MCP behaviour hints (`annotations`) | fewer tokens; clients may use the hints to decide when to ask | none |
+| The bridge announces `tools.listChanged` and sends `notifications/tools/list_changed` once Thunderbird becomes reachable after a failed `tools/list` | tools appear without reconnecting | none |
+| Rights of a paired client can be edited; taking away `filters.autosend` or an account disables all unchanged Forward/Reply rules this client registered, because a rule in one account can use others | such rules stop, like on revocation | enable the rule in Thunderbird if it should go on |
+| Revoke, New token, Remove all clients and Delete exports need a second click | one more click | none |
+| Options > Exported Attachments deletes the files `saveAttachments` wrote | nothing is deleted unless you click | none |

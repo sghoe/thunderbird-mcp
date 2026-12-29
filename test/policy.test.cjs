@@ -194,13 +194,14 @@ describe("every tool has a positive and a negative permission case (Stage 6 acce
     deleteFilter: ["filters.manage"], reorderFilters: ["filters.manage"], applyFilters: ["filters.run"],
     searchContacts: ["contacts.read"], getContact: ["contacts.read"], createContact: ["contacts.write"],
     updateContact: ["contacts.read", "contacts.write"], deleteContact: ["contacts.write"],
+    listTags: ["mail.metadata"],
     listCalendars: ["calendar.read"], listCategories: ["calendar.read"], listEvents: ["calendar.read"], listTasks: ["calendar.read"],
     createEvent: ["compose.review"], createTask: ["compose.review"],
-    updateEvent: ["calendar.read", "calendar.write"], deleteEvent: ["calendar.read", "calendar.write"], updateTask: ["calendar.read", "calendar.write"],
+    updateEvent: ["calendar.read", "calendar.write"], deleteEvent: ["calendar.read", "calendar.write"], updateTask: ["calendar.read", "calendar.write"], deleteTask: ["calendar.read", "calendar.write"],
   };
 
-  it("has an expectation for exactly the 40 tools", () => {
-    assert.equal(Object.keys(EXPECTED).length, 40);
+  it("has an expectation for exactly the 42 tools", () => {
+    assert.equal(Object.keys(EXPECTED).length, 42);
     assert.deepEqual(plain(P.knownTools()).sort(), Object.keys(EXPECTED).sort());
   });
 

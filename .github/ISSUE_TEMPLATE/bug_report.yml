@@ -4,7 +4,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        For security issues, use [private vulnerability reporting](https://github.com/TKasperczyk/thunderbird-mcp/security/advisories/new).
+        For security issues, use [private vulnerability reporting](https://github.com/sghoe/thunderbird-mcp/security/advisories/new).
         Remove auth tokens, email contents, addresses, and other private data from anything you share here.
   - type: input
     id: addon-version

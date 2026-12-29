@@ -28,7 +28,7 @@ const STATES = new Set(Object.values(OPERATION_STATES));
 
 export const OPERATION_STATE_TOOLS = Object.freeze([
   "sendMail", "replyToMessage", "forwardMessage", "saveDraft",
-  "createEvent", "updateEvent", "deleteEvent", "createTask", "updateTask",
+  "createEvent", "updateEvent", "deleteEvent", "createTask", "updateTask", "deleteTask",
 ]);
 
 function isResultObject(result) {

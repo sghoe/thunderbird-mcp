@@ -5,7 +5,8 @@ Machine-checked sources:
 * **Input contract:** `test/baseline/tools-v0.9.2.json`, generated from
   upstream `buildTools()` at commit `1ab1018`. `test/tool-contract.test.cjs`
   enforces, recursively at every schema level (properties, array items,
-  `oneOf`/`anyOf` branches pairwise): exactly these 40 tools; unchanged
+  `oneOf`/`anyOf` branches pairwise): these 40 tools plus the
+  documented additions (`addedTools` in `contract-changes.json`); unchanged
   group/CRUD class; unchanged `type`, `pattern`, `format`, `const`; no removed
   enum value and no new enum; lower bounds (`minLength`, `minItems`,
   `minimum`, …) never rise or appear, upper bounds never fall or appear;
@@ -38,10 +39,11 @@ scenario labels in the parity run.
 
 | Tool | Relevant arguments | Effect | Native |
 |---|---|---|---|
-| `searchMessages` | `query` (`from:`/`subject:`/`to:`/`cc:`), dates, `tag`, `unreadOnly`, `flaggedOnly`, `includeSubfolders`, `offset`/`maxResults`, `countOnly`, `searchBody`, `dedupByMessageId` | metadata + body preview; `searchBody` = body search | ✔ query, from:, paginated, countOnly |
-| `getMessage` | `bodyFormat` markdown/text/html, `rawSource`, `saveAttachments`, `includeInlineImages` | body; html = unsanitised HTML; raw = full source; attachment **export** (writes files); inline images | ✔ all variants |
+| `searchMessages` | `query` (`from:`/`subject:`/`to:`/`cc:`), dates, `tag`, `unreadOnly`, `flaggedOnly`, `includeSubfolders`, `offset`/`maxResults`, `countOnly`, `searchBody`, `dedupByMessageId`, `format` (objects/table) | metadata + body preview; `searchBody` = body search | ✔ query, from:, paginated, countOnly |
+| `getMessage` | `bodyFormat` markdown/text/html, `rawSource`, `saveAttachments`, `includeInlineImages`, `maxBodyChars`/`bodyOffset` | body; html = unsanitised HTML; raw = full source; attachment **export** (writes files); inline images | ✔ all variants |
 | `getMessages` | `messages[]` (batch limit 10, max 20), same options | as `getMessage` | ✔ batch |
-| `getRecentMessages` | `daysBack`, pagination, filters | metadata + preview | ✔ |
+| `listTags` | – | tag keys, labels, colours | ✔ (`reading.native.cjs`) |
+| `getRecentMessages` | `daysBack`, pagination, filters, `format` | metadata + preview; Inboxes only unless `folderPath` is given | ✔ |
 | `displayMessage` | `displayMode` 3pane/tab/window | **GUI side effects**: opens UI, Thunderbird may mark the message read | ✔ 3pane, tab |
 | `updateMessage` | `messageId(s)`, `read`, `flagged`, `addTags`/`removeTags`, `moveTo`, `copyTo`, `trash` | flags/tags; move/copy (source + destination); delete to Trash | ✔ flags/tags, copyTo, moveTo |
 | `deleteMessages` | `messageIds`, `folderPath` | delete (Trash; drafts moved to Trash) | ✔ |
@@ -100,6 +102,7 @@ scenario labels in the parity run.
 | `createTask` | `dueDate`, `priority`, `categories`, `skipReview` | review dialog or direct write | ✔ direct, review |
 | `listTasks` | `completed`, `dueBefore`, `maxResults` | task read | ✔ |
 | `updateTask` | title, due date, description, completion, priority | task write | ✔ |
+| `deleteTask` | `taskId`, `calendarId` | task delete (whole series); attendees = scheduling | ✔ (`reading.native.cjs`) |
 
 ## Not covered natively yet
 

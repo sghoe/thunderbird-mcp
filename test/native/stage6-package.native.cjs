@@ -1,7 +1,7 @@
 "use strict";
 
 // Native Stage 6 check: the packaged dist/thunderbird-mcp.xpi itself (not the
-// source directory) installs in Thunderbird and serves all 40 tools, and it
+// source directory) installs in Thunderbird and serves all 42 tools, and it
 // is the reproducible build of the current sources.
 // Run: THUNDERBIRD_BIN=... node --test test/native/stage6-package.native.cjs
 
@@ -26,7 +26,7 @@ describe("packaged XPI (native)", { skip: !h.thunderbirdBinary() && "THUNDERBIRD
     assert.equal(crypto.createHash("sha256").update(committed).digest("hex"), built.sha256);
   });
 
-  it("installs from the XPI with its build info and serves all 40 tools", async () => {
+  it("installs from the XPI with its build info and serves all 42 tools", async () => {
     const info = await tb.marionette.run(`
       const { AddonManager } = ChromeUtils.importESModule("resource://gre/modules/AddonManager.sys.mjs");
       const addon = await AddonManager.getAddonByID(args.id);
@@ -36,7 +36,7 @@ describe("packaged XPI (native)", { skip: !h.thunderbirdBinary() && "THUNDERBIRD
     assert.equal(info.version, JSON.parse(fs.readFileSync(path.join(h.EXTENSION_DIR, "manifest.json"), "utf8")).version);
     assert.match(info.root, /^jar:file:.*\.xpi!\/$/, "loaded from the XPI, not the source directory");
     const list = await tb.rpc("tools/list", {});
-    assert.equal(list.json?.result?.tools?.length, 40, list.text.slice(0, 300));
+    assert.equal(list.json?.result?.tools?.length, 42, list.text.slice(0, 300));
     const accounts = await tb.call("listAccounts", {});
     assert.ok(Array.isArray(accounts.result) && accounts.result.length >= 1, JSON.stringify(accounts.result));
     const status = await tb.marionette.run(`
@@ -74,14 +74,14 @@ describe("every tool is refused without rights (native, Stage 6 acceptance)", { 
     }
   }
 
-  it("lists no tool and refuses all 40", async () => {
+  it("lists no tool and refuses all 42", async () => {
     const all = (await tb.rpc("tools/list", {})).json.result.tools;
-    assert.equal(all.length, 40);
+    assert.equal(all.length, 42);
     assert.deepEqual((await tb.rpc("tools/list", {}, { client: "nobody" })).json.result.tools, []);
     for (const tool of all) {
       const args = Object.fromEntries((tool.inputSchema.required || []).map((k) => [k, sample(tool.inputSchema.properties[k])]));
       const r = await tb.call(tool.name, args, { client: "nobody" });
-      assert.match(r.rpcError?.message || JSON.stringify(r), /Not permitted for client "nobody": requires /, tool.name);
+      assert.match(r.result?.error || JSON.stringify(r), /Not permitted for client "nobody": requires /, tool.name);
     }
   });
 });

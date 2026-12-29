@@ -2,6 +2,7 @@ const { describe, it, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
+const nodePath = path;
 const { execFileSync } = require('child_process');
 
 const {
@@ -35,9 +36,10 @@ function writeConnectionFile(filePath, { port, token, pid = process.pid }) {
 
 function makeTestOptions(root, overrides = {}) {
   const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
-  const homeDir = path.join(root, 'home');
-  const tmpDir = path.join(root, 'tmp');
-  const runtimeDir = path.join(root, 'runtime');
+  const pathImpl = overrides.pathImpl || path;
+  const homeDir = pathImpl.join(root, 'home');
+  const tmpDir = pathImpl.join(root, 'tmp');
+  const runtimeDir = pathImpl.join(root, 'runtime');
 
   fs.mkdirSync(homeDir, { recursive: true });
   fs.mkdirSync(tmpDir, { recursive: true });
@@ -51,9 +53,9 @@ function makeTestOptions(root, overrides = {}) {
       tmpdir: () => tmpDir,
       homedir: () => homeDir,
     },
-    pathImpl: overrides.pathImpl || path,
+    pathImpl,
     platform: overrides.platform || 'linux',
-    procRoot: overrides.procRoot || path.join(root, 'proc'),
+    procRoot: overrides.procRoot || pathImpl.join(root, 'proc'),
     processImpl: overrides.processImpl || {
       env: overrides.env || {},
       platform: overrides.platform || 'linux',
@@ -63,8 +65,18 @@ function makeTestOptions(root, overrides = {}) {
       ? overrides.runtimeDir
       : runtimeDir,
     uid: Object.prototype.hasOwnProperty.call(overrides, 'uid') ? overrides.uid : uid,
-    darwinFoldersRoot: overrides.darwinFoldersRoot || path.join(root, 'var', 'folders'),
+    darwinFoldersRoot: overrides.darwinFoldersRoot || pathImpl.join(root, 'var', 'folders'),
   };
+}
+
+// Linux path rules need forward slashes and no drive letter. On Windows, use
+// the drive-relative form of the same root, which its file system accepts.
+function posixTestRoot(root) {
+  if (process.platform !== 'win32') return { root, pathImpl: path, fsImpl: fs };
+  const toPosix = file => file.replace(/^[A-Za-z]:/, '').replace(/\\/g, '/');
+  assert.equal(path.parse(root).root.toLowerCase(), path.parse(process.cwd()).root.toLowerCase(), 'fixtures must be on the current drive');
+  const native = file => toPosix(fs.realpathSync.native(file));
+  return { root: toPosix(root), pathImpl: path.posix, fsImpl: { ...fs, realpathSync: Object.assign(native, { native }) } };
 }
 
 // Connection file path for a discovery layout; 'pin' also sets the override.
@@ -477,9 +489,12 @@ describe('Bridge attachment path policy', () => {
 
   for (const layout of ['windows-temp', 'flatpak-cache', 'flatpak-runtime']) {
     it(`reattaches exports from ${layout} without allowing other temp files`, async () => {
-      const tmpDir = path.join(root, 'AppData', 'Local', 'Temp');
-      const options = makeTestOptions(root, {
-        platform: layout === 'windows-temp' ? 'win32' : 'linux',
+      const windows = layout === 'windows-temp';
+      const { root: base, pathImpl: path, fsImpl } = windows ? { root, pathImpl: nodePath, fsImpl: fs } : posixTestRoot(root);
+      const tmpDir = path.join(base, 'AppData', 'Local', 'Temp');
+      const options = makeTestOptions(base, {
+        platform: windows ? 'win32' : 'linux',
+        pathImpl: path,
         osImpl: { tmpdir: () => tmpDir },
       });
       const exportRoot = layout === 'windows-temp' ? path.join(tmpDir, 'thunderbird-mcp-hardened-exports')
@@ -489,7 +504,7 @@ describe('Bridge attachment path policy', () => {
       fs.mkdirSync(path.dirname(file), { recursive: true });
       fs.writeFileSync(file, 'exported attachment');
       // Simulate /proc/self/fd on any host; no process discovery is involved.
-      options.fsImpl = { ...fs, readlinkSync: () => file };
+      options.fsImpl = { ...fsImpl, readlinkSync: () => file };
       const args = { attachments: [file] };
       await inlineAttachmentPaths(args, options);
       assert.equal(args.attachments[0].base64, Buffer.from('exported attachment').toString('base64'));
@@ -517,11 +532,12 @@ describe('Bridge attachment path policy', () => {
   });
 
   it('refuses symlinks into and out of an export directory', async (t) => {
-    const options = makeTestOptions(root);
+    const { root: base, pathImpl: path, fsImpl } = posixTestRoot(root);
+    const options = makeTestOptions(base, { pathImpl: path, fsImpl });
     const exportRoot = path.join(options.homeDir, '.var/app/net.thunderbird.Thunderbird/cache/tmp/thunderbird-mcp-hardened-exports');
     const exported = path.join(exportRoot, 'message_1');
-    const documents = path.join(root, 'Documents');
-    const alias = path.join(root, 'export-alias');
+    const documents = path.join(base, 'Documents');
+    const alias = path.join(base, 'export-alias');
     fs.mkdirSync(exported, { recursive: true });
     fs.mkdirSync(documents);
     fs.writeFileSync(path.join(exported, 'report.pdf'), 'exported attachment');
@@ -954,7 +970,7 @@ describe('Bridge discovery', () => {
     assert.equal(readConnectionInfo(options), null);
     assert.match(buildConnectionDiscoveryErrorMessage(), /THUNDERBIRD_MCP_CONNECTION_FILE/);
     assert.match(buildConnectionDiscoveryErrorMessage(), /file not found/);
-    assert.match(buildConnectionDiscoveryErrorMessage(), /\nThe add-on may be disabled in Thunderbird; see README: https:\/\/github\.com\/TKasperczyk\/thunderbird-mcp#release-channel-and-experiment-api-add-ons$/);
+    assert.match(buildConnectionDiscoveryErrorMessage(), /\nThe add-on may be disabled in Thunderbird; see README: https:\/\/github\.com\/sghoe\/thunderbird-mcp#release-channel-and-experiment-api-add-ons$/);
   });
 
   it('discoverConnectionInfo collects every valid candidate, not just the winner', () => {

@@ -209,6 +209,20 @@
         "parameters": []
       },
       {
+        "name": "getAttachmentExports",
+        "type": "function",
+        "async": true,
+        "description": "Get the path and number of attachment export folders",
+        "parameters": []
+      },
+      {
+        "name": "deleteAttachmentExports",
+        "type": "function",
+        "async": true,
+        "description": "Delete every attachment exported for MCP clients",
+        "parameters": []
+      },
+      {
         "name": "getListenAll",
         "type": "function",
         "async": true,

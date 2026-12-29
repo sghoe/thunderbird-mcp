@@ -267,6 +267,30 @@ describe("client authentication and management", () => {
     assert.deepEqual(plain(env.sandbox.registry.readFilterRegistry().entries), []);
   });
 
+  for (const [label, change] of [
+    ["the client loses filters.autosend", { capabilities: ["filters.manage"] }],
+    ["it loses an account, even another one than the rule's", { accounts: ["account1"] }],
+    ["it loses the rule's account", { accounts: ["account2"] }],
+  ]) {
+    it(`stops registered sending rules when ${label}`, async () => {
+      const full = { ...settings, capabilities: ["filters.autosend", "filters.manage"], accounts: ["account1", "account2"] };
+      const { client } = await env.sandbox.api.createClient(full);
+      const forward = env.makeRule("Forward rule", [{ type: 2, value: "x@example.invalid" }]);
+      const flag = env.makeRule("Flag rule", [{ type: 1 }]);
+      env.filterList.filters.push(forward, flag);
+      for (const rule of [forward, flag]) env.sandbox.registry.registerFilterChange(client.id, "account1", rule);
+
+      const widened = await env.sandbox.api.updateClient(client.id, { ...full, name: "Renamed", capabilities: [...full.capabilities, "mail.raw"] });
+      assert.equal(widened.filters, undefined, "nothing was taken away");
+      assert.equal(forward.enabled, true);
+
+      const narrowed = await env.sandbox.api.updateClient(client.id, { ...full, ...change });
+      assert.deepEqual(plain(narrowed.filters.disabled), [{ account: "account1", name: "Forward rule" }]);
+      assert.deepEqual([forward.enabled, flag.enabled], [false, true]);
+      assert.equal(env.sandbox.registry.readFilterRegistry().entries.length, 2, "the rules stay registered to the client");
+    });
+  }
+
   it("reports a rule whose disabling could not be saved", async () => {
     const { client } = await env.sandbox.api.createClient(settings);
     const forward = env.makeRule("Forward rule", [{ type: 2, value: "x@example.invalid" }]);

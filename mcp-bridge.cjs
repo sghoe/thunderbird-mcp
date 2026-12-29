@@ -12,7 +12,10 @@ const path = require('path');
 const os = require('os');
 
 const THUNDERBIRD_HOSTS = ['127.0.0.1'];
-const CONNECTION_RETRY_DELAY_MS = 1000;
+// Wait between looks for a connection file; the tests shorten it.
+const CONNECTION_RETRY_DELAY_MS = /^[1-9]\d{0,4}$/.test(process.env.THUNDERBIRD_MCP_RETRY_DELAY_MS || '')
+  ? Number(process.env.THUNDERBIRD_MCP_RETRY_DELAY_MS)
+  : 1000;
 const CONNECTION_MAX_RETRIES = 5;
 const CONNECTION_CACHE_TTL_MS = 5000; // 5 seconds
 
@@ -1190,7 +1193,7 @@ function formatDiscoveryAttempts(attempts = lastDiscoveryAttempts) {
     .join('; ');
 }
 
-const ADDON_DISABLED_HINT = 'The add-on may be disabled in Thunderbird; see README: https://github.com/TKasperczyk/thunderbird-mcp#release-channel-and-experiment-api-add-ons';
+const ADDON_DISABLED_HINT = 'The add-on may be disabled in Thunderbird; see README: https://github.com/sghoe/thunderbird-mcp#release-channel-and-experiment-api-add-ons';
 
 function buildConnectionDiscoveryErrorMessage() {
   return (
@@ -1217,6 +1220,19 @@ function sanitizeJson(data) {
   sanitized = sanitized.replace(/((?:^|[^\\])(?:\\\\)*)\n/gm, '$1\\n');
   sanitized = sanitized.replace(/((?:^|[^\\])(?:\\\\)*)\t/gm, '$1\\t');
   return sanitized;
+}
+
+// A failed tool call is a tool result, so the model sees the reason and can
+// correct the call; any other request fails with a JSON-RPC error.
+function errorResponse(message, code, text) {
+  if (message?.method === 'tools/call') {
+    return {
+      jsonrpc: '2.0',
+      id: message.id ?? null,
+      result: { content: [{ type: 'text', text: JSON.stringify({ error: text }) }], isError: true },
+    };
+  }
+  return { jsonrpc: '2.0', id: message?.id ?? null, error: { code, message: text } };
 }
 
 async function handleMessage(line) {
@@ -1253,7 +1269,7 @@ async function handleMessage(line) {
         id: message.id,
         result: {
           protocolVersion: negotiated,
-          capabilities: { tools: {} },
+          capabilities: { tools: { listChanged: true } },
           serverInfo: SERVER_INFO,
         },
       };
@@ -1278,11 +1294,7 @@ async function handleMessage(line) {
     try {
       inlinedLocalFiles = (await inlineAttachmentPaths(message.params.arguments)) > 0;
     } catch (e) {
-      return {
-        jsonrpc: '2.0',
-        id: message.id,
-        error: { code: -32602, message: e.message }
-      };
+      return errorResponse(message, -32602, e.message);
     }
   }
 
@@ -1537,6 +1549,55 @@ async function forwardToThunderbird(message, { inlinedLocalFiles = false } = {})
 }
 // END BRIDGE FORWARDING
 
+// Clients ask for the tool list once. If Thunderbird was not reachable then,
+// look for it in the background and announce the list when it is there.
+const TOOLS_WATCH_MIN_DELAY_MS = 2 * CONNECTION_RETRY_DELAY_MS;
+const TOOLS_WATCH_MAX_DELAY_MS = 30 * CONNECTION_RETRY_DELAY_MS;
+
+// A refused or missing token stays wrong until the configuration changes;
+// everything else (not started, connection reset, timeout) can pass.
+function canRecover(err) {
+  return ![err, err?.cause].some(e => e?.statusCode === 403) && !/client token/i.test(err?.message || '');
+}
+
+function createToolsWatch(announce) {
+  let timer = null;
+  let run = 0;
+  function stop() {
+    run++;
+    clearTimeout(timer);
+    timer = null;
+  }
+  function start() {
+    if (timer) return;
+    const current = ++run;
+    let delay = TOOLS_WATCH_MIN_DELAY_MS;
+    const schedule = () => {
+      timer = setTimeout(look, delay);
+      timer.unref(); // never keeps the bridge alive
+      delay = Math.min(delay * 2, TOOLS_WATCH_MAX_DELAY_MS);
+    };
+    const look = async () => {
+      let found = false;
+      try {
+        if (readConnectionInfo()) {
+          const response = await forwardToThunderbird({ jsonrpc: '2.0', id: 'bridge-tools-watch', method: 'tools/list' });
+          found = Array.isArray(response?.result?.tools);
+          if (!found) return current === run && stop();
+        }
+      } catch (err) {
+        if (!canRecover(err)) return current === run && stop();
+      }
+      if (current !== run) return;
+      if (!found) return schedule();
+      stop();
+      announce();
+    };
+    schedule();
+  }
+  return { start, stop };
+}
+
 function startBridge() {
   let pendingRequests = 0;
   let stdinClosed = false;
@@ -1560,26 +1621,31 @@ function startBridge() {
     });
   }
 
+  const toolsWatch = createToolsWatch(() => {
+    debugLog('tools available, announcing the list');
+    void writeOutput(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' }) + '\n');
+  });
+
   function dispatch(line) {
     if (!line.trim()) {
       return;
     }
 
-    let messageId = null;
-    let messageMethod = null;
+    let message = null;
     try {
-      const parsed = JSON.parse(line);
-      messageId = parsed.id ?? null;
-      messageMethod = parsed.method ?? null;
+      message = JSON.parse(line);
     } catch {
-      // Leave as null when request cannot be parsed
+      // Stays null when the request cannot be parsed
     }
+    const messageId = message?.id ?? null;
+    const messageMethod = message?.method ?? null;
 
     debugLog(`recv method=${messageMethod} id=${messageId}`);
 
     pendingRequests++;
     handleMessage(line)
       .then(async (response) => {
+        if (messageMethod === 'tools/list' && response?.result) toolsWatch.stop();
         if (response !== null) {
           await writeOutput(JSON.stringify(compactToolResultJsonText(response)) + '\n');
           debugLog(`send id=${messageId} method=${messageMethod}`);
@@ -1587,11 +1653,9 @@ function startBridge() {
       })
       .catch(async (err) => {
         debugLog(`error id=${messageId} method=${messageMethod} message=${err.message}`);
-        await writeOutput(JSON.stringify({
-          jsonrpc: '2.0',
-          id: messageId,
-          error: { code: -32700, message: `Bridge error: ${err.message}` }
-        }) + '\n');
+        if (messageMethod === 'tools/list' && canRecover(err)) toolsWatch.start();
+        const code = message === null ? -32700 : -32000;
+        await writeOutput(JSON.stringify(errorResponse(message, code, `Bridge error: ${err.message}`)) + '\n');
       })
       .finally(() => {
         pendingRequests--;

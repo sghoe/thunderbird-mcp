@@ -11,12 +11,16 @@ permissions:
 
 jobs:
   test:
-    name: tests (Node ${{ matrix.node-version }})
-    runs-on: ubuntu-latest
+    name: tests (Node ${{ matrix.node-version }}, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest]
         node-version: ['18.x', '22.x', '24.x']
+        include:
+          - os: windows-latest
+            node-version: '22.x'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -26,7 +30,13 @@ jobs:
         with:
           node-version: ${{ matrix.node-version }}
       # The test suite has zero runtime dependencies, so no install step.
+      # The runner's work directory: on Windows the default temp directory can
+      # be on another drive than the checkout.
       - name: Run tests
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+          TMPDIR: ${{ runner.temp }}
         run: npm test
 
   lint:

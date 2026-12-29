@@ -1,9 +1,9 @@
 # Thunderbird MCP
 
-[![CI](https://github.com/TKasperczyk/thunderbird-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/TKasperczyk/thunderbird-mcp/actions/workflows/ci.yml)
-[![Tools](https://img.shields.io/badge/40_Tools-email%2C_compose%2C_filters%2C_calendar%2C_contacts-blue.svg)](#what-you-can-do)
+[![CI](https://github.com/sghoe/thunderbird-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/sghoe/thunderbird-mcp/actions/workflows/ci.yml)
+[![Tools](https://img.shields.io/badge/42_Tools-email%2C_compose%2C_filters%2C_calendar%2C_contacts-blue.svg)](#what-you-can-do)
 [![Localhost Only](https://img.shields.io/badge/Privacy-localhost_only-green.svg)](#security)
-[![Thunderbird](https://img.shields.io/badge/Thunderbird-102%2B-0a84ff.svg)](https://www.thunderbird.net/)
+[![Thunderbird](https://img.shields.io/badge/Thunderbird-140--159-0a84ff.svg)](https://www.thunderbird.net/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-grey.svg)](LICENSE)
 
 Give your AI assistant full access to Thunderbird -- search mail, compose messages, manage filters, and organize your inbox. All through the [Model Context Protocol](https://modelcontextprotocol.io/).
@@ -20,7 +20,7 @@ Give your AI assistant full access to Thunderbird -- search mail, compose messag
 
 ## Why?
 
-Thunderbird has no official API for AI tools. Your AI assistant can't read your email, can't help you draft replies, can't organize your inbox. This extension fixes that -- it exposes 40 tools over MCP so any compatible AI (Claude, GPT, local models) can work with your mail the way you'd expect.
+Thunderbird has no official API for AI tools. Your AI assistant can't read your email, can't help you draft replies, can't organize your inbox. This extension fixes that -- it exposes 42 tools over MCP so any compatible AI (Claude, GPT, local models) can work with your mail the way you'd expect.
 
 Compose sends and event/task creation require review by default because **Block `skipReview`** starts enabled. `skipReview: true` is honored only after you explicitly disable that safety setting. While enabled, meetings with attendees other than the calendar user are read-only through MCP, and adding attendees is blocked: calendar servers can email invitations, updates, or cancellations without review. Automatic Forward/Reply filter actions have a separate opt-in, disabled by default.
 
@@ -34,7 +34,7 @@ Compose sends and event/task creation require review by default because **Block 
   (Claude, etc.)           mcp-bridge.cjs                    Extension + HTTP Server
 ```
 
-The Thunderbird extension embeds a local HTTP server; every MCP client authenticates with its own token paired in the settings page. The Node.js bridge translates between MCP's stdio protocol and HTTP, discovering the port automatically via a connection file. The bridge handles MCP lifecycle methods (initialize, ping) locally, so clients can connect even before Thunderbird is fully loaded.
+The Thunderbird extension embeds a local HTTP server; every MCP client authenticates with its own token paired in the settings page. The Node.js bridge translates between MCP's stdio protocol and HTTP, discovering the port automatically via a connection file. The bridge handles MCP lifecycle methods (initialize, ping) locally, so clients can connect even before Thunderbird is fully loaded. If a client asks for the tools before Thunderbird is reachable, the bridge tells it to ask again (`notifications/tools/list_changed`) as soon as it is.
 
 The bridge starts when executed directly or loaded by a desktop client's Node bootstrap. Tests or library consumers that only need its exports must set `THUNDERBIRD_MCP_NO_AUTOSTART=1` before requiring `mcp-bridge.cjs`.
 
@@ -51,9 +51,10 @@ The bridge starts when executed directly or loaded by a desktop client's Node bo
 | `searchMessages` | Search by subject, sender, recipient, body preview, date range, or tags. Multi-word queries are AND-of-tokens (every word must appear somewhere). Prefix with `from:`, `subject:`, `to:`, or `cc:` to restrict to one field. Set `searchBody: true` for full-text body search via Thunderbird's Gloda index. Supports `includeSubfolders`, `countOnly`, and offset-based pagination. Results include `threadId` and `preview` snippet. By default, `dedupByMessageId` collapses the same RFC Message-ID found in multiple folders/labels into one row and reports the other folder paths in `dupLocations`; set `dedupByMessageId: false` to return every location. |
 | `getMessage` | Read full email content -- `bodyFormat`: `markdown` (default), `text`, or `html`. Set `rawSource: true` for the complete RFC 2822 source (all headers + MIME parts). Optional attachment saving. Set `includeInlineImages: true` to append supported inline CID images as MCP image blocks (PNG, JPEG, GIF, or WebP; max 1 MiB base64 per image and 4 MiB total). Skipped images are reported in attachment metadata. |
 | `getMessages` | Read full email content for up to the configured batch limit in one call (default 10, max 20). Uses the same `bodyFormat`, `rawSource`, and attachment options as `getMessage`; each item supplies `messageId` and `folderPath`. |
-| `getRecentMessages` | Get recent messages with date, unread, and tag filtering. Supports pagination. Results include `threadId` and `preview`. |
+| `getRecentMessages` | Get recent messages from the Inboxes (or one folder) with date, unread, and flagged filtering. Supports pagination. Results include `threadId` and `preview`. |
 | `displayMessage` | Open a message in Thunderbird's GUI -- `3pane` (default), `tab`, or `window` mode |
 | `updateMessage` | Mark read/unread, flag/unflag, add/remove tags, move or copy between folders, or trash -- supports bulk via `messageIds`. `copyTo` preserves the source and can add a Gmail label. |
+| `listTags` | List the available tags with the keys `updateMessage` and `searchMessages` use |
 | `deleteMessages` | Delete messages -- drafts are safely moved to Trash |
 | `createFolder` | Create new subfolders to organize your mail |
 | `renameFolder` | Rename an existing mail folder |
@@ -64,9 +65,15 @@ The bridge starts when executed directly or loaded by a desktop client's Node bo
 
 `searchMessages` scans cooperatively with a best-effort 20-second budget. Header searches count and sort collected matches before pagination, including those beyond 10,000; only the returned page loads full result fields. Counts and totals are best-effort when folders change during a long search, even if no truncation is reported. Unscoped searches still request an IMAP refresh for each visited folder, but results use the locally available cache. Opening a native database and taking its key snapshot are synchronous and cannot be interrupted by this budget.
 
-Message results remain a plain array when `offset` is omitted or null, including incomplete searches and `searchBody: true`. To receive completeness information, provide `offset: 0` (or another offset) for a paginated object. Only object responses can include `truncated: true` and a `message` explaining why; `countOnly` retains its existing object response and can also include these fields. Partial counts and `totalMatches` cover only observed matches, and date ordering covers only that subset. `hasMore` describes additional pages within the collected results and becomes false at their end, even if `truncated` is true; an empty returned page also sets it false. To improve coverage, narrow the folder, date range, or query (or set `includeSubfolders: false`).
+`getRecentMessages` and header searches read the newest stored messages of each folder first, so a search that runs out of time still covers the recent ones. With `sortOrder: "asc"` the oldest come first; `searchBody` results follow the index's relevance. `startDate` and `endDate` must be readable dates (ISO 8601 recommended; an end date without a time includes that day) and `sortOrder` must be `asc` or `desc`; anything else is an error.
 
-For `searchBody: true`, object responses are conservatively marked `truncated: true`: Gloda returns candidates ranked by relevance and exposes no reliable completeness indicator. It applies its limit before removing stale index rows, so even a short result can omit other matches. Plain-array responses carry no completeness information. Narrowing the text query improves coverage; use header search when header/preview matching is sufficient.
+Without `folderPath`, `getRecentMessages` reads the Inbox of every accessible account with its subfolders, but not special folders stored below an Inbox (Sent, Trash, Junk, Drafts, Templates, Archives). Pass `folderPath` for any other folder.
+
+Message results remain a plain array when `offset` is omitted or null. An incomplete array is followed by a second text block starting with `Incomplete result (truncated)`. With `offset: 0` (or another offset) you get a paginated object, which can include `truncated: true` and a `message` explaining why; `countOnly` objects can too. Partial counts and `totalMatches` cover only observed matches, and date ordering covers only that subset. `hasMore` describes additional pages within the collected results and becomes false at their end, even if `truncated` is true; an empty returned page also sets it false. To improve coverage, narrow the folder, date range, or query (or set `includeSubfolders: false`).
+
+`format: "table"` on both searches returns `{ columns, rows }` instead of one object per message, which makes long lists about a quarter smaller. `columns` names the positions in each row.
+
+For `searchBody: true`, object responses are conservatively marked `truncated: true`: Gloda returns candidates ranked by relevance and exposes no reliable completeness indicator. It applies its limit before removing stale index rows, so even a short result can omit other matches. Plain arrays carry the same notice as a second text block. Narrowing the text query improves coverage; use header search when header/preview matching is sufficient.
 
 `updateMessage` takes tag **keys**, not display labels: for example, `addTags: ["my=20project"]` uses a key generated for a label with a space. Keys must be non-empty printable ASCII without spaces, parentheses, brackets, braces, `%`, `*`, double quotes, backslashes, `<`, `>`, or `;`. This follows [Thunderbird's keyword handling](https://searchfox.org/comm-central/source/mailnews/imap/public/nsIImapService.idl), including its extra restrictions beyond [RFC 3501 atoms](https://www.rfc-editor.org/rfc/rfc3501#section-9). `=` and legacy modified UTF-7 keys containing `&` are accepted. Invalid entries in either `addTags` or `removeTags` fail the entire call with an error naming those entries before any messages are changed.
 
@@ -82,11 +89,13 @@ Message body formats (`getMessage` and `getMessages`):
 
 Structured MIME extraction keeps the first body's representation outside multipart/alternative and joins later fragments of that same type in message order, including after inline attachments. A footer of another type cannot replace the main body. Alternatives select the requested representation; attached text files are excluded using Thunderbird's attachment metadata. Encryption checks also classify the joined content before exposing it.
 
+**Long messages.** `maxBodyChars` limits the returned body (`getMessage` and `getMessages`). A shortened body has `bodyTruncated: true`, the full `bodyLength` and `nextBodyOffset`; pass that as `bodyOffset` to `getMessage` to continue. Raw source is never shortened.
+
 `includeInlineImages: true` is a separate opt-in for supported inline CID images as MCP image blocks; it does not add image URLs to the Markdown body.
 
 **External and detached attachments.** A MIME part can carry `X-Mozilla-External-Attachment-URL` (Thunderbird writes it when an attachment is detached; any sender can forge it). Such parts only hold a local notice. Attachment bytes are read exclusively from the message itself through its own message service and a validated part number; the reported URL is never fetched (no HTTP, `file:`, or UNC access). External parts are listed with `external: true` and an `error` instead of a `filePath` or image block, and a direct (`skipReview: true`) forward of a message containing them is refused. The native review forward (`skipReview: false`) attaches only the stored notice (verified on Thunderbird 153.5.0esr).
 
-**Ambiguous Message-IDs.** Message-IDs are chosen by the sender and are not unique. When several messages in the selected folder share the requested Message-ID, message tools refuse the call instead of choosing one.
+**Ambiguous Message-IDs.** Message-IDs are chosen by the sender and are not unique. When several messages in the selected folder share the requested Message-ID, message tools refuse the call instead of choosing one. The error lists each match under `candidates` with a `msgref:…` reference; pass the right one as `messageId`. References stay valid until Thunderbird or the add-on restarts.
 
 ### Compose
 
@@ -161,6 +170,7 @@ New or replaced Move/Copy actions store the resolved folder's canonical URI, inc
 | `deleteEvent` | Delete an event or series; `recurrenceId` excludes one occurrence. Meetings with other attendees cannot be deleted while **Block `skipReview`** is on. |
 | `createTask` | Open a pre-filled task dialog for review; direct creation via `skipReview` requires explicitly disabling the default safety block |
 | `listTasks` | List tasks/to-dos from calendars -- filter by completion status, due date, or calendar |
+| `deleteTask` | Delete a task, or a whole recurring series. Event IDs are refused; tasks with attendees other than the calendar user follow the same Block `skipReview` rule as meetings. |
 | `updateTask` | Update a task's title, due date, description, priority, completion status, or percent complete. Only tasks are changed (an event ID is refused); tasks with attendees other than the calendar user follow the same Block `skipReview` rule as meetings. |
 
 `recurrence` accepts a single RRULE, such as `FREQ=WEEKLY;BYDAY=MO,TU` or `RRULE:FREQ=DAILY;COUNT=10`. The optional prefix is case-insensitive. Control characters (including CR/LF), malformed rules, `SECONDLY`/`MINUTELY`, and `HOURLY` on all-day events are rejected; Thunderbird's recurrence parser validates the rule before saving. On update, `recurrence: ""` or `null` clears the rule. Replacing a rule discards existing EXDATEs and modified occurrences.
@@ -217,7 +227,9 @@ Every MCP client gets its own token and its own rights. Until you pair one, all 
 
 1. Open Tools > Add-ons > Thunderbird MCP (hardened fork) > Options > **Clients**.
 2. Enter a name (for example "Claude Desktop"), pick a profile (`read-only`, `drafts`, `automation`, or `custom` to tick single capabilities), tick the accounts this client may see, and optionally calendars and address books.
-3. Click **Pair client** and copy the token. It is shown once; only a SHA-256 verifier is stored. Use **New token** to replace it or **Revoke** to remove the client.
+3. Click **Pair client** and copy the token. It is shown once; only a SHA-256 verifier is stored. Use **New token** to replace it or **Revoke** to remove the client; both ask for a second click.
+
+**Edit** changes the name and rights of a paired client; its token stays valid and the new rights apply to its next request. Taking away `filters.autosend` or an account also disables the automatic Forward/Reply rules this client created. They stay in the filter list, so you can switch wanted ones on again.
 
 Profiles: `read-only` reads accounts, folders, messages (Markdown/text), contacts, calendars and filters. `drafts` adds flags/tags, saving drafts and opening review windows; it cannot send unattended. `automation` holds every capability. Global settings (account list, disabled tools, Block `skipReview`, encrypted mail, filter send actions, all calendars/address books) stay upper limits for every client.
 
@@ -293,7 +305,7 @@ That's it. Your AI can now access Thunderbird.
 
 For `sendMail`, `saveDraft`, `replyToMessage`, and `forwardMessage`, pass `attachments` as a JSON array, not a JSON-encoded string. The stdio bridge reads file-path attachments on the host and sends inline base64 to Thunderbird. The existing bridge limit is **18 MiB per path attachment**, now also applied to `saveDraft`. The extension's direct-HTTP path limit remains 50 MiB; inline base64 remains limited to 25 MiB of encoded data. Both transports enforce at most 20 attachments and 50 MiB of decoded attachments per operation.
 
-UNC/network and device paths, dotfiles and dot-directories, application-data directories (Windows `AppData` and the macOS home `Library`), and credential/key filenames are refused. Windows alternate data streams and path components ending in dots or spaces are also refused. Files exported by `getMessage(saveAttachments: true)` can still be attached again, and ordinary local document paths continue to work. If any attachment is refused, missing, invalid, or over a limit, the entire operation fails before sending, saving a draft, or opening a review window. The error identifies refused entries; temporary files created during the failed conversion are removed. Callers that previously relied on partial attachment success must handle this error explicitly.
+UNC/network and device paths, dotfiles and dot-directories, application-data directories (Windows `AppData` and the macOS home `Library`), and credential/key filenames are refused. Windows alternate data streams and path components ending in dots or spaces are also refused. Files exported by `getMessage(saveAttachments: true)` can still be attached again (they stay in the temporary directory until you delete them under Options > **Exported Attachments**), and ordinary local document paths continue to work. If any attachment is refused, missing, invalid, or over a limit, the entire operation fails before sending, saving a draft, or opening a review window. The error identifies refused entries; temporary files created during the failed conversion are removed. Callers that previously relied on partial attachment success must handle this error explicitly.
 
 ## Security
 
@@ -320,6 +332,7 @@ UNC/network and device paths, dotfiles and dot-directories, application-data dir
 | Bridge can't find `connection.json` | Set `THUNDERBIRD_MCP_CONNECTION_FILE` explicitly if your environment uses a non-standard temp/runtime path |
 | Missing recent emails | IMAP folders can be stale. Click the folder in Thunderbird to sync, or right-click > Properties > Repair Folder |
 | Tool not found after update | Reconnect MCP (`/mcp` in Claude Code) to pick up new tools |
+| Client shows no tools because Thunderbird was started later | The list refreshes by itself once Thunderbird is reachable; clients that ignore `tools/list_changed` need a reconnect |
 | `searchBody` returns no results | IMAP accounts need offline sync enabled for Gloda to index message bodies |
 | `rawSource` fails on IMAP | Requires local/offline message copy. Enable offline sync or click the message first to cache it. |
 
@@ -327,7 +340,7 @@ UNC/network and device paths, dotfiles and dot-directories, application-data dir
 
 This add-on uses Thunderbird's Experiment APIs. The add-on team has [announced plans to disable them on the Release channel](https://thunderbird.topicbox.com/groups/addons/T5426c1d2b0ba520c); Thunderbird has since [reported a postponement](https://blog.thunderbird.net/2026/06/thunderbird-monthly-development-digest-june-2026/), so do not assume every Release version blocks them.
 
-If Thunderbird disables the add-on for this reason, use [Thunderbird ESR](https://www.thunderbird.net/thunderbird/all/) (Extended Support Release), which this add-on supports. It has been verified working on **140.16.0esr** and **153.3.1esr**. Check **Tools > Add-ons and Themes** to confirm the add-on is enabled, then open its Options page for the server status and any startup error.
+If Thunderbird disables the add-on for this reason, use [Thunderbird ESR](https://www.thunderbird.net/thunderbird/all/) (Extended Support Release), which this add-on supports. This fork is tested on **153.5.0esr**; ESR 140 is accepted by the manifest but untested here. Check **Tools > Add-ons and Themes** to confirm the add-on is enabled, then open its Options page for the server status and any startup error.
 
 ---
 
@@ -374,13 +387,14 @@ thunderbird-mcp/
 │   ├── options.js              # Settings page logic
 │   ├── icons/                  # Extension icons
 │   └── mcp_server/
-│       ├── api.js              # All 40 MCP tools + auth + access control
-│       ├── core/               # Pure policy/decision modules (no XPCOM, enforced)
+│       ├── api.js              # HTTP server, auth, access control, Thunderbird calls
+│       ├── core/               # Tool schemas, policy, parsing (no XPCOM, enforced)
 │       └── schema.json
 ├── test/                       # Test suite (node:test, zero dependencies)
 │   └── native/                 # Native Thunderbird tests (THUNDERBIRD_BIN)
 ├── docs/hardening/             # Hardening decisions, architecture, migration
 └── scripts/
+    ├── build-xpi.cjs          # Reproducible XPI build
     ├── build.sh
     └── install.sh
 ```
@@ -388,7 +402,7 @@ thunderbird-mcp/
 ## Known issues
 
 - IMAP folder databases can be stale until you click on them in Thunderbird
-- HTML-only emails are converted to plain text (original formatting is lost)
+- `bodyFormat: "text"` and `"markdown"` simplify HTML mail; `"html"` returns the original markup
 - IMAP folder operations (rename, delete, move) are async -- verify with `listFolders` after
 - Combining tags with move/trash on IMAP may not preserve tags on the moved copy -- use separate calls
 - Thunderbird itself still runs pre-existing filters with cross-account move/copy targets automatically; the MCP filter tools refuse to update such rules (except disabling or deleting them) and `applyFilters` skips them

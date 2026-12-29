@@ -1,6 +1,6 @@
 "use strict";
 
-// Legitimate workflows for all 40 tools against the synthetic profile.
+// Legitimate workflows for the 40 upstream tools against the synthetic profile.
 // Used for the native functional baseline (upstream v0.9.2 vs. this fork)
 // and as a native regression run after every stage. Records the outcome and
 // the result *shape* of each call; content is synthetic and deterministic.

@@ -5,6 +5,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { Core } = require("./helpers/core-modules.cjs");
 
 // start() probes each port asynchronously before binding; let it reach the
 // bind/write step before a test changes the mocked failure conditions.
@@ -69,6 +70,7 @@ function loadServerLifecycle(overrides = {}) {
 
   const connectionPath = "/mock-tmp/thunderbird-mcp-hardened/connection.json";
   const sandbox = {
+    Core,
     writeDiagnostic: (fields) => { state.diagnostics = [...(state.diagnostics || []), fields]; },
     MCP_DEFAULT_PORT: 8765,
     MCP_MAX_PORT_ATTEMPTS: 10,

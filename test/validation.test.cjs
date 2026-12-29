@@ -36,6 +36,7 @@ function getMarkedApiSnippet(startMarker, endMarker) {
 
 function loadProductionAttachmentValidation(overrides = {}) {
   const sandbox = {
+    Core,
     getConfiguredGetMessagesLimit: () => 20,
     _tempAttachFiles: new Set(),
     _pinnedAttachFiles: new Set(),
@@ -60,7 +61,6 @@ function loadProductionAttachmentValidation(overrides = {}) {
     getMarkedApiSnippet('// BEGIN NATIVE ATTACHMENT CONVERSION', '// END NATIVE ATTACHMENT CONVERSION'),
     getMarkedApiSnippet('// BEGIN OUTBOUND MAIL TOOLS', '// END OUTBOUND MAIL TOOLS'),
     getMarkedApiSnippet('// BEGIN OUTBOUND ATTACHMENT LIMITS', '// END OUTBOUND ATTACHMENT LIMITS'),
-    getMarkedApiSnippet('// BEGIN CONTACT FIELD CONSTANTS', '// END CONTACT FIELD CONSTANTS'),
     getMarkedApiSnippet('// BEGIN FILTER SEARCH TERM HELPERS', '// END FILTER SEARCH TERM HELPERS'),
     getMarkedApiSnippet('// BEGIN TOOL SCHEMA BUILDER', '// END TOOL SCHEMA BUILDER'),
     getMarkedApiSnippet('// BEGIN TOOL SCHEMA VALIDATOR', '// END TOOL SCHEMA VALIDATOR'),
@@ -124,37 +124,9 @@ function validateProductionToolArgs(name, args) {
 }
 
 function loadProductionContactTools() {
-  const source = apiSource;
-  const constantsStart = source.indexOf('const CONTACT_PHONE_TYPES =');
-  const constantsEnd = source.indexOf('const CONTACT_ADDRESS_FIELDS =', constantsStart);
-  const buildToolsStart = source.indexOf('function buildTools()');
-  const fieldsStart = source.indexOf('const contactFieldProperties =', buildToolsStart);
-  const fieldsEnd = source.indexOf('\n      return [', fieldsStart);
-  const getContactName = source.indexOf('name: "getContact"', fieldsEnd);
-  const contactToolsStart = source.lastIndexOf('      {', getContactName);
-  const deleteContactName = source.indexOf('name: "deleteContact"', getContactName);
-  const contactToolsEnd = source.lastIndexOf('      {', deleteContactName);
-
-  assert.ok(constantsStart >= 0 && constantsEnd > constantsStart,
-    'production contact type constants missing');
-  assert.ok(fieldsStart >= 0 && fieldsEnd > fieldsStart,
-    'production contact field schemas missing from buildTools()');
-  assert.ok(contactToolsStart >= 0 && contactToolsEnd > contactToolsStart,
-    'production contact tool schemas missing from buildTools()');
-
-  const sandbox = {};
-  vm.createContext(sandbox);
-  vm.runInContext(`
-${source.slice(constantsStart, constantsEnd)}
-${source.slice(fieldsStart, fieldsEnd)}
-this.contactTools = [
-${source.slice(contactToolsStart, contactToolsEnd)}
-];`, sandbox);
-
-  return {
-    source,
-    tools: sandbox.contactTools,
-  };
+  const names = ['getContact', 'createContact', 'updateContact'];
+  const all = productionAttachmentValidation.buildTools();
+  return { source: apiSource, tools: names.map(name => all.find(tool => tool.name === name)) };
 }
 
 const productionContacts = loadProductionContactTools();
@@ -1729,6 +1701,68 @@ function dispatchHttp(state, message, headers = {}) {
   });
 }
 
+// A failed call is a tool result with isError: { error, ... } as JSON text.
+function toolError(json) {
+  assert.equal(json.error, undefined, 'not a protocol error');
+  assert.equal(json.result.isError, true);
+  return JSON.parse(json.result.content[0].text).error;
+}
+
+describe('Tool call failures at the production HTTP handler', () => {
+  const call = (params) => ({ jsonrpc: '2.0', id: 3, method: 'tools/call', params });
+
+  it('answers calls without a known tool with a protocol error', async () => {
+    const { state } = makeOutboundMailRuntime({ dispatch: true });
+    for (const [params, message] of [[{ name: 'noSuchTool' }, /Unknown tool: noSuchTool/], [{}, /Missing tool name/], [undefined, /Missing tool name/]]) {
+      const { json } = await dispatchHttp(state, call(params));
+      assert.equal(json.result, undefined);
+      assert.equal(json.error.code, -32602);
+      assert.match(json.error.message, message);
+      assert.equal(json.id, 3);
+    }
+  });
+
+  it('marks validation failures, disabled tools and handler errors as failed tool results', async () => {
+    const { runtime, state } = makeOutboundMailRuntime({ dispatch: true });
+    const missing = await dispatchHttp(state, call({ name: 'sendMail', arguments: {} }));
+    assert.match(toolError(missing.json), /Missing required parameter: to/);
+    assert.doesNotMatch(toolError(missing.json), /^Error:/);
+    assert.equal(JSON.parse(missing.json.result.content[0].text).operationState, 'failed', 'refused before it started');
+    runtime.composeMail = async () => ({ error: 'nope', operationState: 'failed' });
+    const refused = await dispatchHttp(state, call({ name: 'sendMail', arguments: productionToolArgs.sendMail }));
+    assert.equal(toolError(refused.json), 'nope');
+    assert.equal(JSON.parse(refused.json.result.content[0].text).operationState, 'failed');
+    runtime.composeMail = async () => { throw new Error('broke'); };
+    assert.match(toolError((await dispatchHttp(state, call({ name: 'sendMail', arguments: productionToolArgs.sendMail }))).json), /broke/);
+    runtime.isToolEnabled = () => false;
+    assert.match(toolError((await dispatchHttp(state, call({ name: 'sendMail', arguments: productionToolArgs.sendMail }))).json), /disabled/);
+  });
+
+  it('does not mark successful results', async () => {
+    const { runtime, state } = makeOutboundMailRuntime({ dispatch: true });
+    runtime.composeMail = async () => ({ success: true });
+    const { json } = await dispatchHttp(state, call({ name: 'sendMail', arguments: productionToolArgs.sendMail }));
+    assert.equal('isError' in json.result, false);
+    assert.equal(json.result.content[0].text, '{"success":true}');
+  });
+
+  it('lists each tool with behaviour hints and without internal fields', async () => {
+    const { state } = makeOutboundMailRuntime({ dispatch: true });
+    const { json } = await dispatchHttp(state, { jsonrpc: '2.0', id: 4, method: 'tools/list' });
+    const hints = Object.fromEntries(json.result.tools.map(tool => [tool.name, tool.annotations]));
+    for (const tool of json.result.tools) {
+      assert.deepEqual(Object.keys(tool).sort(), ['annotations', 'description', 'inputSchema', 'name', 'title']);
+    }
+    assert.equal(hints.searchMessages.readOnlyHint, true);
+    for (const name of ['getMessage', 'displayMessage', 'createFolder']) {
+      assert.deepEqual([hints[name].readOnlyHint, hints[name].destructiveHint], [false, false], name);
+    }
+    for (const name of ['sendMail', 'saveDraft', 'updateMessage', 'deleteTask', 'emptyTrash', 'applyFilters', 'createEvent']) {
+      assert.deepEqual([hints[name].readOnlyHint, hints[name].destructiveHint], [false, true], name);
+    }
+  });
+});
+
 describe('Per-client authorization at the production HTTP handler', () => {
   const profileClient = profile => makeTestClient(Core, { profile, capabilities: Core.policy.capabilitiesForProfile(profile) });
   const callMessage = (name, args) => ({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name, arguments: args } });
@@ -1748,7 +1782,7 @@ describe('Per-client authorization at the production HTTP handler', () => {
       runAsClient: (_client, fn) => { ran.push(true); return fn(); },
     });
     const { json } = await dispatchHttp(state, callMessage('sendMail', { ...productionToolArgs.sendMail, skipReview: true }));
-    assert.match(json.error.message, /Not permitted for client "test client": requires compose\.send/);
+    assert.match(toolError(json), /Not permitted for client "test client": requires compose\.send/);
     assert.equal(ran.length, 0);
     assert.equal(state.sent + state.windows, 0);
   });
@@ -1757,14 +1791,14 @@ describe('Per-client authorization at the production HTTP handler', () => {
     const { state } = makeOutboundMailRuntime({ dispatch: true, authenticateClient: () => profileClient('drafts') });
     // "true" is coerced to true before the decision: compose.send is required.
     const { json } = await dispatchHttp(state, callMessage('sendMail', { ...productionToolArgs.sendMail, skipReview: 'true' }));
-    assert.match(json.error.message, /requires compose\.send/);
+    assert.match(toolError(json), /requires compose\.send/);
   });
 
   it('requires files.attach for attachments the bridge read from local files', async () => {
     const { state } = makeOutboundMailRuntime({ dispatch: true, authenticateClient: () => profileClient('drafts') });
     const args = { ...productionToolArgs.saveDraft, attachments: [{ name: 'id_rsa', base64: 'QQ==' }] };
     const marked = await dispatchHttp(state, callMessage('saveDraft', args), { 'X-Thunderbird-MCP-Local-Files': '1' });
-    assert.match(marked.json.error.message, /requires files\.attach/);
+    assert.match(toolError(marked.json), /requires files\.attach/);
     assert.equal(state.drafts, 0);
     const unmarked = await dispatchHttp(state, callMessage('saveDraft', args));
     assert.equal(unmarked.json.error, undefined);

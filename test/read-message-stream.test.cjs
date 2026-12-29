@@ -57,9 +57,9 @@ function loadInlineImageFetcher({
     return source.slice(start, end);
   }
 
-  const fetchStart = source.indexOf("function fetchInlineImageBase64(source) {");
+  const fetchStart = source.indexOf("function fetchInlineImageBase64(msgHdr, source) {");
   const fetchEnd = source.indexOf(
-    "async function appendInlineImageContent() {",
+    "async function appendInlineImageContent(",
     fetchStart
   );
   assert.ok(fetchStart >= 0, "fetchInlineImageBase64 missing");
@@ -77,8 +77,6 @@ function loadInlineImageFetcher({
     source.slice(fetchStart, fetchEnd),
   ].join("\n");
   const sandbox = {
-    // getMessage scope: the authorized message and its own message service.
-    msgHdr: { folder: { getUriForMsg: () => "message-uri" } },
     Core,
     MailServices: { messageServiceFromURI: () => ({ getUrlForUri: () => ({ spec: OWN_MESSAGE_URL }) }) },
     btoa: globalThis.btoa,
@@ -104,7 +102,9 @@ function loadInlineImageFetcher({
 this.fetchInlineImageBase64 = fetchInlineImageBase64;`,
     sandbox
   );
-  return sandbox.fetchInlineImageBase64;
+  // The authorized message; its own message service is mocked above.
+  const msgHdr = { folder: { getUriForMsg: () => "message-uri" } };
+  return imageSource => sandbox.fetchInlineImageBase64(msgHdr, imageSource);
 }
 
 const OWN_MESSAGE_URL = "mailbox:///fixture/Inbox?number=1";
@@ -115,7 +115,7 @@ function loadGetMessage({ stream, log, findMessageError }) {
   const source = fs.readFileSync(apiPath, "utf8");
   const helperStart = source.indexOf("// BEGIN RAW MIME ATTACHMENT HELPERS");
   const helperEnd = source.indexOf("// END RAW MIME ATTACHMENT HELPERS");
-  const getMessageStart = source.indexOf("function getMessage(messageId,");
+  const getMessageStart = source.indexOf("function loadMimeMessage(");
   const getMessageEnd = source.indexOf(
     "async function getMessages(",
     getMessageStart

@@ -87,9 +87,9 @@ const allowedChanges = {
 };
 
 describe("tool contract parity with upstream v0.9.2", () => {
-  it("keeps exactly the 40 baseline tools", () => {
+  it("keeps the 40 baseline tools and adds only documented ones", () => {
     assert.deepEqual(baseline.tools.map((t) => t.name).sort(), [...EXPECTED_TOOLS].sort());
-    assert.deepEqual(current.map((t) => t.name).sort(), [...EXPECTED_TOOLS].sort());
+    assert.deepEqual(current.map((t) => t.name).sort(), [...EXPECTED_TOOLS, ...Object.keys(changes.addedTools)].sort());
   });
 
   const now = Object.fromEntries(current.map((tool) => [tool.name, tool]));
@@ -103,6 +103,9 @@ describe("tool contract parity with upstream v0.9.2", () => {
   }
 
   it("documents every allowed change with a reason", () => {
+    for (const [name, reason] of Object.entries(changes.addedTools)) {
+      assert.ok(!EXPECTED_TOOLS.includes(name) && reason.length > 20, `addedTools.${name} needs a reason`);
+    }
     for (const section of ["addedProperties", "removedProperties", "changedRequired"]) {
       for (const [where, reason] of Object.entries(changes[section])) {
         assert.ok(EXPECTED_TOOLS.includes(where.split(".")[0]), `${section}: unknown tool in ${where}`);

@@ -3,6 +3,7 @@ const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
+const { loadBuildTools } = require("./helpers/tool-contract.cjs");
 
 // ── Helpers that mirror production logic ──────────────────────────────
 
@@ -78,6 +79,7 @@ const ALL_TOOLS = [
   { name: "getMessage", group: "messages", crud: "read" },
   { name: "getMessages", group: "messages", crud: "read" },
   { name: "getRecentMessages", group: "messages", crud: "read" },
+  { name: "listTags", group: "messages", crud: "read" },
   { name: "displayMessage", group: "messages", crud: "read" },
   { name: "sendMail", group: "messages", crud: "create" },
   { name: "replyToMessage", group: "messages", crud: "create" },
@@ -102,6 +104,7 @@ const ALL_TOOLS = [
   { name: "createEvent", group: "calendar", crud: "create" },
   { name: "createTask", group: "calendar", crud: "create" },
   { name: "listTasks", group: "calendar", crud: "read" },
+  { name: "deleteTask", group: "calendar", crud: "delete" },
   { name: "updateTask", group: "calendar", crud: "update" },
   { name: "updateEvent", group: "calendar", crud: "update" },
   { name: "deleteEvent", group: "calendar", crud: "delete" },
@@ -752,28 +755,12 @@ describe("Build version: options.js display parsing", () => {
 // ── Structural: ALL_TOOLS sync with production ───────────────────────
 
 describe("Structural: test data matches production source", () => {
-  it("ALL_TOOLS count matches tool definitions in api.js", () => {
-    const apiPath = path.join(__dirname, "..", "extension", "mcp_server", "api.js");
-    const src = fs.readFileSync(apiPath, "utf8");
-    // Count tool name declarations in the tools array: name: "toolName"
-    // Each tool object in the `const tools = [...]` array has a name field
-    const nameMatches = src.match(/{\s*name:\s*"[a-zA-Z]+"/g);
-    assert.ok(nameMatches, "Could not find tool name declarations in api.js");
-    assert.equal(
-      ALL_TOOLS.length,
-      nameMatches.length,
-      `Test ALL_TOOLS has ${ALL_TOOLS.length} tools but api.js has ${nameMatches.length} tool definitions. ` +
-      `Update ALL_TOOLS when adding/removing tools.`
-    );
-  });
-
-  it("ALL_TOOLS names match production tool names", () => {
-    const apiPath = path.join(__dirname, "..", "extension", "mcp_server", "api.js");
-    const src = fs.readFileSync(apiPath, "utf8");
-    const nameMatches = src.match(/{\s*name:\s*"([a-zA-Z]+)"/g);
-    const prodNames = nameMatches.map(m => m.match(/"([a-zA-Z]+)"/)[1]).sort();
-    const testNames = ALL_TOOLS.map(t => t.name).sort();
-    assert.deepStrictEqual(testNames, prodNames, "Test ALL_TOOLS names don't match production");
+  it("ALL_TOOLS matches the production tools", () => {
+    const pick = ({ name, group, crud }) => ({ name, group, crud });
+    const byName = (a, b) => (a.name < b.name ? -1 : 1);
+    const src = fs.readFileSync(path.join(__dirname, "..", "extension", "mcp_server", "api.js"), "utf8");
+    const production = loadBuildTools(src)().map(pick).sort(byName);
+    assert.deepStrictEqual(ALL_TOOLS.map(pick).sort(byName), JSON.parse(JSON.stringify(production)));
   });
 
   it("VALID_GROUPS matches production VALID_GROUPS", () => {

@@ -2,47 +2,13 @@
 
 const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
-const vm = require("node:vm");
-
-function loadRawMimeHelpers() {
-  const apiPath = path.resolve(__dirname, "../extension/mcp_server/api.js");
-  const source = fs.readFileSync(apiPath, "utf8");
-  function markedSnippet(startMarker, endMarker) {
-    const start = source.indexOf(startMarker);
-    const end = source.indexOf(endMarker);
-    assert.ok(start >= 0, `${startMarker} missing`);
-    assert.ok(end > start, `${endMarker} missing`);
-    return source.slice(start, end);
-  }
-
-  const snippet = [
-    markedSnippet("// BEGIN RAW MIME PARSING HELPERS", "// END RAW MIME PARSING HELPERS"),
-    markedSnippet("// BEGIN RAW MIME ATTACHMENT HELPERS", "// END RAW MIME ATTACHMENT HELPERS"),
-  ].join("\n");
-  const sandbox = {
-    Uint8Array,
-    TextDecoder,
-    atob: globalThis.atob,
-  };
-  vm.createContext(sandbox);
-  vm.runInContext(
-    `${snippet}
-this.parseAttachmentPartsFromRawMime = parseAttachmentPartsFromRawMime;
-this.attachmentSaveLooksWrong = attachmentSaveLooksWrong;`,
-    sandbox
-  );
-  return {
-    parseAttachmentPartsFromRawMime: sandbox.parseAttachmentPartsFromRawMime,
-    attachmentSaveLooksWrong: sandbox.attachmentSaveLooksWrong,
-  };
-}
+const { Core } = require("./helpers/core-modules.cjs");
 
 const {
   parseAttachmentPartsFromRawMime,
   attachmentSaveLooksWrong,
-} = loadRawMimeHelpers();
+  selectRawMimeAttachment,
+} = Core.rawMime;
 
 function utf8(bytes) {
   return Buffer.from(bytes).toString("utf8");
@@ -352,5 +318,32 @@ describe("attachment save size heuristic", () => {
     assert.equal(attachmentSaveLooksWrong(100, 0), true);
     assert.equal(attachmentSaveLooksWrong(100, 91), true);
     assert.equal(attachmentSaveLooksWrong(1000, 940), true);
+  });
+});
+
+describe("selectRawMimeAttachment", () => {
+  const part = (filename, contentType, size, extra = {}) =>
+    ({ filename, contentType, bytes: new Array(size).fill(0), disposition: "attachment", ...extra });
+
+  it("prefers the name, then Content-ID, then type", () => {
+    const named = part("Report.pdf", "application/pdf", 5);
+    const image = part("", "image/png", 5, { contentId: "<Logo@x>" });
+    const other = part("other.bin", "application/octet-stream", 5);
+    const parts = [other, image, named];
+    assert.equal(selectRawMimeAttachment(parts, { name: " report.PDF ", contentType: "image/png" }), named);
+    assert.equal(selectRawMimeAttachment(parts, { name: "gone.png", contentId: "logo@x", contentType: "application/pdf" }), image);
+    assert.equal(selectRawMimeAttachment(parts, { name: "gone.pdf", contentType: "application/pdf; name=x" }), named);
+    assert.equal(selectRawMimeAttachment(parts, { name: "gone", contentType: "text/plain" }), null);
+    assert.equal(selectRawMimeAttachment([], { name: "Report.pdf" }), null);
+  });
+
+  it("separates equal names by type, size and disposition", () => {
+    const small = part("a.txt", "text/plain", 10);
+    const large = part("a.txt", "text/plain", 100);
+    const inline = part("a.txt", "text/plain", 100, { disposition: "inline" });
+    const html = part("a.txt", "text/html", 90);
+    assert.equal(selectRawMimeAttachment([small, html, large], { name: "a.txt", contentType: "text/plain" }, 90), large);
+    assert.equal(selectRawMimeAttachment([inline, large], { name: "a.txt", contentType: "text/plain" }, 100), large);
+    assert.equal(selectRawMimeAttachment([small, large], { name: "a.txt", contentType: "text/plain" }, null), small);
   });
 });

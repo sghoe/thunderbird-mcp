@@ -5,6 +5,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { Core } = require("./helpers/core-modules.cjs");
 
 const source = fs.readFileSync(path.resolve(__dirname, "../extension/mcp_server/api.js"), "utf8");
 // Same marker assertions and VM loading pattern as privacy-messages.test.cjs.
@@ -59,9 +60,19 @@ function loadTools({ allowed = false, streamError = null } = {}) {
     },
   };
   const headers = [];
-  folder.msgDatabase = { enumerateMessages: () => headers };
+  folder.msgDatabase = {
+    listAllKeys: () => headers.map((_, index) => index),
+    containsKey: (key) => key < headers.length,
+    getMsgHdrForKey: (key) => headers[key],
+  };
   const sandbox = {
+    Core,
     console,
+    Ci: { nsMsgMessageFlags: { Expunged: 0x8 }, nsMsgFolderFlags: {} },
+    getAccessibleFolder: () => ({ folder }),
+    isFolderAccessible: () => true,
+    refreshImapFolderSync() {},
+    toColumnarTable: () => assert.fail("not requested"),
     Services: { prefs: { getBoolPref: (name, fallback) => (name.endsWith(".allowEncryptedMessages") ? allowed : fallback) } },
     NetUtil: { readInputStreamToString: (stream, count) => stream.read(count) },
     MailServices: {
@@ -79,7 +90,8 @@ function loadTools({ allowed = false, streamError = null } = {}) {
     periodicFolderRestriction: () => sandbox.__periodic || null,
     DEFAULT_MAX_RESULTS: 50,
     MAX_SEARCH_RESULTS_CAP: 200,
-    SEARCH_COLLECTION_CAP: 10000,
+    SEARCH_YIELD_EVERY: 250,
+    SEARCH_TIME_BUDGET_MS: 20000,
   };
   vm.createContext(sandbox);
   vm.runInContext([
@@ -87,7 +99,9 @@ function loadTools({ allowed = false, streamError = null } = {}) {
     snippet("// BEGIN PRIVACY PREFERENCE HELPERS", "// END PRIVACY PREFERENCE HELPERS"),
     snippet("// BEGIN RAW MIME PARSING HELPERS", "// END RAW MIME PARSING HELPERS"),
     snippet("// BEGIN ENCRYPTED MESSAGE GUARD", "// END ENCRYPTED MESSAGE GUARD"),
+    snippet("// BEGIN INLINE IMAGE CONTENT HELPERS", "// END INLINE IMAGE CONTENT HELPERS"),
     snippet("// BEGIN SEARCH RESULT HELPERS", "// END SEARCH RESULT HELPERS"),
+    snippet("// BEGIN MESSAGE SEARCH", "// END MESSAGE SEARCH"),
     snippet("function displayMessage(", "function isTrashOrDescendant("),
   ].join("\n"), sandbox);
   return {
@@ -105,11 +119,11 @@ function plain(value) {
 }
 
 describe("getRecentMessages protects subjects of encrypted mail", () => {
-  it("returns the transmitted subject without a preview for recorded encrypted messages", () => {
+  it("returns the transmitted subject without a preview for recorded encrypted messages", async () => {
     const h = loadTools();
     h.add({ id: "encrypted", enigmail: DECRYPTION_OKAY, raw: ENCRYPTED_RAW, date: 2 });
     h.add({ id: "clear", date: 1 });
-    const rows = plain(h.api.getRecentMessages(h.folder.URI, 36500));
+    const rows = plain(await h.api.getRecentMessages(h.folder.URI, 36500));
     assert.equal(rows.length, 2);
     assert.equal(rows[0].id, "encrypted");
     assert.equal(rows[0].subject, OUTER_SUBJECT);
@@ -123,12 +137,12 @@ describe("getRecentMessages protects subjects of encrypted mail", () => {
     assert.equal(h.stats.closed, 1);
   });
 
-  it("reads stored messages only for protected rows on the returned page", () => {
+  it("reads stored messages only for protected rows on the returned page", async () => {
     const h = loadTools();
     for (let index = 0; index < 30; index++) {
       h.add({ id: `m-${index}`, enigmail: DECRYPTION_OKAY, raw: ENCRYPTED_RAW, date: index + 1 });
     }
-    const page = plain(h.api.getRecentMessages(h.folder.URI, 36500, 3, 0));
+    const page = plain(await h.api.getRecentMessages(h.folder.URI, 36500, 3, 0));
     assert.equal(page.messages.length, 3);
     assert.equal(page.totalMatches, 30);
     for (const row of page.messages) {
@@ -139,25 +153,25 @@ describe("getRecentMessages protects subjects of encrypted mail", () => {
     assert.equal(h.stats.streams, 3);
   });
 
-  it("returns cached subjects and previews after explicit opt-in", () => {
+  it("returns cached subjects and previews after explicit opt-in", async () => {
     const h = loadTools({ allowed: true });
     h.add({ id: "encrypted", enigmail: DECRYPTION_OKAY, raw: ENCRYPTED_RAW });
-    const [row] = plain(h.api.getRecentMessages(h.folder.URI, 36500));
+    const [row] = plain(await h.api.getRecentMessages(h.folder.URI, 36500));
     assert.equal(row.subject, CACHED_SUBJECT);
     assert.equal(row.preview, "Cached decrypted preview");
     assert.equal(row.encryptedContentWithheld, undefined);
     assert.equal(h.stats.streams, 0);
   });
 
-  it("leaves signed-only messages unchanged", () => {
+  it("leaves signed-only messages unchanged", async () => {
     const h = loadTools();
     h.add({ id: "signed", enigmail: GOOD_SIGNATURE });
-    const [row] = plain(h.api.getRecentMessages(h.folder.URI, 36500));
+    const [row] = plain(await h.api.getRecentMessages(h.folder.URI, 36500));
     assert.equal(row.subject, CACHED_SUBJECT);
     assert.equal(h.stats.streams, 0);
   });
 
-  it("uses a placeholder when the transmitted subject cannot be read within the header bound", () => {
+  it("uses a placeholder when the transmitted subject cannot be read within the header bound", async () => {
     const oversized = `X-Padding: ${"a".repeat(HEADER_LIMIT)}\r\nSubject: Outer\r\n\r\nbody`;
     const duplicate = "Subject: One\r\nSubject: Two\r\n\r\nbody";
     for (const [label, options] of [
@@ -167,7 +181,7 @@ describe("getRecentMessages protects subjects of encrypted mail", () => {
     ]) {
       const h = loadTools({ streamError: options.streamError });
       h.add({ id: "encrypted", enigmail: DECRYPTION_OKAY, raw: options.raw || ENCRYPTED_RAW });
-      const [row] = plain(h.api.getRecentMessages(h.folder.URI, 36500));
+      const [row] = plain(await h.api.getRecentMessages(h.folder.URI, 36500));
       assert.equal(row.subject, "[Encrypted message]", label);
       assert.equal(row.encryptedContentWithheld, true, label);
       assert.ok(h.stats.bytesRead <= HEADER_LIMIT, `${label}: read ${h.stats.bytesRead} bytes`);
@@ -195,9 +209,8 @@ describe("displayMessage while encrypted message access is off", () => {
 
   it("refuses to mark an unread message read when periodic rules of its Inbox would react", () => {
     const h = loadTools();
-    h.add({ id: "message", raw: CLEAR_RAW });
+    const header = h.add({ id: "message", raw: CLEAR_RAW });
     h.api.__periodic = { error: "periodic filter refused" };
-    const header = h.folder.msgDatabase.enumerateMessages()[0];
     header.isRead = false;
     assert.equal(h.api.displayMessage("message", h.folder.URI).error, "periodic filter refused");
     assert.equal(h.stats.displayed, 0);

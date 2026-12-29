@@ -103,10 +103,10 @@ describe("paired clients (native)", { skip: !h.thunderbirdBinary() && "THUNDERBI
   it("refuses ungranted effects without side effects", async () => {
     const sent = tb.smtp.messages.length;
     const send = await tb.call("sendMail", { to: "x@sink.test", subject: "s", body: "b", skipReview: true }, { client: "drafter" });
-    assert.match(send.rpcError.message, /requires compose\.send/);
+    assert.match(send.result.error, /requires compose\.send/);
     const [msg] = await tb.waitForMessages(`${ALICE}/Inbox`, 1);
     const exp = await tb.call("getMessage", { messageId: msg.id, folderPath: `${ALICE}/Inbox`, saveAttachments: true }, { client: "reader" });
-    assert.match(exp.rpcError.message, /requires attachments\.export/);
+    assert.match(exp.result.error, /requires attachments\.export/);
     assert.equal(tb.smtp.messages.length, sent);
   });
 
@@ -114,7 +114,7 @@ describe("paired clients (native)", { skip: !h.thunderbirdBinary() && "THUNDERBI
     const own = await tb.call("searchMessages", { query: "", folderPath: `${ALICE}/Inbox` }, { client: "reader" });
     assert.ok(Array.isArray(own.result) && own.result.length >= 1, JSON.stringify(own));
     const other = await tb.call("searchMessages", { query: "", folderPath: `${BOB}/Inbox` }, { client: "reader" });
-    assert.ok(other.result?.error || other.rpcError, JSON.stringify(other));
+    assert.ok(other.isError && other.result.error, JSON.stringify(other));
     const full = await tb.call("searchMessages", { query: "", folderPath: `${BOB}/Inbox` }, { client: "harness" });
     assert.ok(Array.isArray(full.result) && full.result.length >= 1, JSON.stringify(full));
     const access = await tb.call("getAccountAccess", {}, { client: "reader" });
@@ -135,7 +135,7 @@ describe("paired clients (native)", { skip: !h.thunderbirdBinary() && "THUNDERBI
     } } });
     const before = await folderCount(`${ALICE}/Drafts`).catch(() => 0);
     const refused = await viaBridge(tb.connection.file, tb.clientTokens.drafter, message(1));
-    assert.match(refused.error?.message || "", /requires files\.attach/, JSON.stringify(refused));
+    assert.match(refused.result?.content[0].text || "", /requires files\.attach/, JSON.stringify(refused));
     const allowed = await viaBridge(tb.connection.file, tb.clientTokens.harness, message(2));
     const result = JSON.parse(allowed.result.content[0].text);
     assert.equal(result.success, true, JSON.stringify(result));
@@ -231,9 +231,28 @@ describe("pairing in the options page (native)", { skip: !h.thunderbirdBinary() 
     assert.ok(names.includes("getMessage"));
     assert.equal(names.includes("sendMail"), false);
 
+    const edited = await ui(`
+      const item = [...doc.querySelectorAll("#clientList li")].find(li => li.textContent.includes("UI reader"));
+      [...item.querySelectorAll("button")].find(b => b.textContent === "Edit").click();
+      const accounts = [...doc.querySelectorAll("#clientAccountList input")].filter(box => box.checked).map(box => box.value);
+      const profile = doc.getElementById("clientProfile");
+      const shown = profile.value;
+      profile.value = "none";
+      profile.dispatchEvent(new doc.defaultView.Event("change"));
+      doc.getElementById("createClientBtn").click();
+      await until(() => doc.getElementById("clientStatus").textContent.startsWith("Saved"), "saved");
+      return { accounts, shown };
+    `);
+    assert.deepEqual(edited, { accounts: ["account1"], shown: "read-only" });
+    const narrowed = await tb.rpc("tools/list", {}, { token });
+    assert.deepEqual([narrowed.status, narrowed.json.result.tools], [200, []], "same token, no rights left");
+
     await ui(`
       const item = [...doc.querySelectorAll("#clientList li")].find(li => li.textContent.includes("UI reader"));
-      [...item.querySelectorAll("button")].find(b => b.textContent === "Revoke").click();
+      const revoke = [...item.querySelectorAll("button")].find(b => b.textContent === "Revoke");
+      revoke.click();
+      if (!doc.getElementById("clientList").textContent.includes("UI reader")) throw new Error("revoked by one click");
+      revoke.click();
       await until(() => !doc.getElementById("clientList").textContent.includes("UI reader"), "revoked");
       return true;
     `);

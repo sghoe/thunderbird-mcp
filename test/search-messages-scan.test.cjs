@@ -22,7 +22,7 @@ function constant(name) {
   return match[0];
 }
 
-function makeFolder(name, { account = "account1", count = 0, messages, children = [], isServer = false, legacy = false } = {}) {
+function makeFolder(name, { account = "account1", count = 0, messages, children = [], isServer = false, legacy = false, flags = 0 } = {}) {
   const stats = { refreshes: 0, databaseReads: 0, snapshots: 0, headerReads: 0, contentReads: 0, propertyReads: 0 };
   const hooks = {};
   let generation = 0;
@@ -32,6 +32,10 @@ function makeFolder(name, { account = "account1", count = 0, messages, children 
     prettyName: name,
     account,
     isServer,
+    flags,
+    getFoldersWithFlags(wanted) {
+      return [...(flags & wanted ? [folder] : []), ...children.flatMap(child => child.getFoldersWithFlags(wanted))];
+    },
     subFolders: children,
     get hasSubFolders() { return children.length > 0; },
     updateFolder() { stats.refreshes++; },
@@ -159,7 +163,10 @@ function makeHarness({ roots = [makeFolder("INBOX", { count: 3 })], onYield, glo
         },
       },
     },
-    Ci: { nsMsgMessageFlags: { Expunged: 0x8 }, nsITimer: { TYPE_ONE_SHOT: 0 } },
+    Ci: {
+      nsMsgMessageFlags: { Expunged: 0x8 }, nsITimer: { TYPE_ONE_SHOT: 0 },
+      nsMsgFolderFlags: { Inbox: 0x1000, Trash: 0x100, SentMail: 0x200, Drafts: 0x400, Queue: 0x800, Junk: 0x40000000, Archive: 0x4000, Templates: 0x400000, Virtual: 0x20 },
+    },
     NetUtil: { readInputStreamToString: (stream, count) => stream.read(count) },
     MailServices: {
       mimeConverter: { decodeMimeHeader: value => value.replace(/=\?utf-8\?q\?([^?]*)\?=/gi, (_, text) => text.replace(/_/g, " ")) },
@@ -168,7 +175,7 @@ function makeHarness({ roots = [makeFolder("INBOX", { count: 3 })], onYield, glo
     },
     isAccountAllowed: key => allowedAccounts.has(key),
     getAllowedAccountIds: () => [],
-    buildTools: () => [{ name: "searchMessages", group: "messages" }],
+    buildTools: () => [{ name: "searchMessages", group: "messages" }, { name: "getRecentMessages", group: "messages" }],
   });
   const keywordStart = source.indexOf("const INTERNAL_KEYWORDS = new Set([");
   const keywordEnd = source.indexOf("]);", keywordStart);
@@ -179,9 +186,11 @@ function makeHarness({ roots = [makeFolder("INBOX", { count: 3 })], onYield, glo
     snippet("// BEGIN RAW MIME PARSING HELPERS", "// END RAW MIME PARSING HELPERS"),
     snippet("// BEGIN PROTECTED SUBJECT HELPERS", "// END PROTECTED SUBJECT HELPERS"),
     source.slice(keywordStart, keywordEnd + 3),
+    snippet("// BEGIN INLINE IMAGE CONTENT HELPERS", "// END INLINE IMAGE CONTENT HELPERS"),
     snippet("// BEGIN SEARCH RESULT HELPERS", "// END SEARCH RESULT HELPERS"),
-    snippet("function isFolderAccessible(", "function toColumnarTable("),
+    snippet("function isFolderAccessible(", "function listAccounts("),
     snippet("function getUserTags(", "// BEGIN OUTBOUND ATTACHMENT CONVERSION"),
+    snippet("// BEGIN OPEN FOLDER", "// END OPEN FOLDER"),
     snippet("// BEGIN MESSAGE SEARCH", "// END MESSAGE SEARCH"),
     snippet("// BEGIN MCP TEXT SANITIZATION", "// END MCP TEXT SANITIZATION"),
     snippet("// BEGIN TOOL DISPATCH", "// END TOOL DISPATCH"),
@@ -362,12 +371,12 @@ describe("searchMessages production budget, mutations and access", () => {
   it("continues past removed or failing keys and marks incomplete results", async () => {
     const folder = makeFolder("Archive", { count: 300 });
     folder.hooks.header = key => { if (key === 270) throw new Error("Unreadable header"); };
-    const h = makeHarness({ roots: [folder], onYield() { folder.headers.delete(251); } });
+    const h = makeHarness({ roots: [folder], onYield() { folder.headers.delete(40); } });
     const result = await h.search({ offset: 0, maxResults: 200 });
     assert.equal(result.totalMatches, 298);
     assert.equal(result.truncated, true);
     assert.equal(result.messages[0].id, "m-299@example.com");
-    assert.ok(result.messages.every(row => !["m-250@example.com", "m-269@example.com"].includes(row.id)));
+    assert.ok(result.messages.every(row => !["m-39@example.com", "m-269@example.com"].includes(row.id)));
   });
 
   it("does not hydrate a key reused for a different message during a yield", async () => {
@@ -646,5 +655,99 @@ describe("searchMessages protects subjects of encrypted mail", () => {
       }
       assert.equal(folder.rawReads, 0);
     }
+  });
+});
+
+// The extra text block that follows a plain array.
+function notice(h, result) {
+  return Array.from(h.runtime.buildToolResultContent(result), block => block.text).slice(1);
+}
+
+describe("partial results are newest first and marked", () => {
+  const DAY = 86400000;
+
+  it("keeps the newest messages when the time runs out", async () => {
+    const h = makeHarness({ roots: [makeFolder("Archive", { count: 700 })], onYield(runtime) { runtime.advance(20000); } });
+    const newest = await h.runtime.callTool("searchMessages", { query: "", folderPath: h.roots[0].URI, maxResults: 2 });
+    assert.deepEqual(Array.from(newest, row => row.id), ["m-699@example.com", "m-698@example.com"]);
+    const [text] = notice(h, newest);
+    assert.match(text, /^Incomplete result \(truncated\): .*20-second/);
+    assert.equal(h.runtime.buildToolResultContent(newest)[0].text.includes("truncated"), false, "rows stay a plain array");
+  });
+
+  it("adds no notice to complete results", async () => {
+    const h = makeHarness();
+    assert.deepEqual(notice(h, await h.runtime.callTool("searchMessages", { query: "", folderPath: h.roots[0].URI })), []);
+  });
+
+  it("returns a table with the same rows on request", async () => {
+    const h = makeHarness({ roots: [makeFolder("Archive", { count: 3 })] });
+    const objects = await h.search({ offset: 0 });
+    const table = await h.search({ offset: 0, format: "table" });
+    assert.equal(table.totalMatches, 3);
+    const rows = table.messages.rows.map(row => Object.fromEntries(row.map((value, i) => [table.messages.columns[i], value])));
+    assert.deepEqual(rows, objects.messages);
+    const plainTable = await h.search({ format: "table" });
+    assert.deepEqual(plainTable.columns, table.messages.columns);
+    assert.equal(plainTable.truncated, undefined);
+    assert.deepEqual(await h.search({ countOnly: true, format: "table" }), { count: 3 });
+  });
+
+  it("keeps the incomplete marker in a table", async () => {
+    const h = makeHarness({ roots: [makeFolder("Archive", { count: 700 })], onYield(runtime) { runtime.advance(20000); } });
+    const table = await h.search({ format: "table" });
+    assert.equal(table.truncated, true);
+    assert.match(table.message, /20-second/);
+  });
+
+  it("refuses unreadable dates before opening a folder", async () => {
+    const h = makeHarness();
+    for (const searchBody of [false, true]) {
+      assert.match((await h.search({ query: "x", searchBody, startDate: "nope" })).error, /Invalid startDate/);
+    }
+    assert.equal(h.roots[0].stats.databaseReads, 0);
+  });
+
+  describe("getRecentMessages", () => {
+    const recent = async (h, args = {}) => JSON.parse(JSON.stringify(await h.runtime.callTool("getRecentMessages", args)));
+    const INBOX = 0x1000;
+
+    it("reads every Inbox with its ordinary subfolders, but no special folders", async () => {
+      const row = (id) => [{ messageId: id, date: 1 }];
+      const sent = makeFolder("INBOX/Sent", { messages: row("sent"), flags: 0x200 });
+      const project = makeFolder("INBOX/Project", { messages: row("project") });
+      const inbox = makeFolder("INBOX", { messages: row("inbox"), flags: INBOX, children: [sent, project] });
+      const other = makeFolder("Lists", { messages: row("list") });
+      const root = makeFolder("Root", { isServer: true, children: [other, inbox] });
+      const second = makeFolder("Inbox2", { account: "account2", messages: row("second"), flags: INBOX });
+      const h = makeHarness({ roots: [root, makeFolder("Root2", { account: "account2", isServer: true, children: [second] })] });
+      assert.deepEqual((await recent(h)).map(r => r.id).sort(), ["inbox", "project", "second"]);
+      assert.equal(other.stats.databaseReads, 0);
+      assert.deepEqual((await recent(h, { includeSubfolders: false })).map(r => r.id).sort(), ["inbox", "second"]);
+      assert.deepEqual((await recent(h, { folderPath: sent.URI })).map(r => r.id), ["sent"], "an explicit folder is always read");
+    });
+
+    it("drops messages before the cutoff and finds the newest beyond 10000", async () => {
+      const inbox = makeFolder("INBOX", { count: 10100, flags: INBOX });
+      const h = makeHarness({ roots: [inbox] });
+      h.advance(10 * DAY);
+      assert.deepEqual(await recent(h, { daysBack: 5 }), []);
+      const page = await recent(h, { daysBack: 30, maxResults: 1, offset: 0 });
+      assert.equal(page.totalMatches, 10100);
+      assert.equal(page.messages[0].id, "m-10099@example.com");
+    });
+
+    it("reports a named folder it cannot open as an error", async () => {
+      const broken = makeFolder("Broken", { count: 1 });
+      Object.defineProperty(broken, "msgDatabase", { get() { return null; } });
+      const h = makeHarness({ roots: [broken] });
+      assert.match((await recent(h, { folderPath: broken.URI })).error, /Could not access folder database/);
+    });
+
+    it("yields to Thunderbird while scanning", async () => {
+      const h = makeHarness({ roots: [makeFolder("INBOX", { count: 1000, flags: INBOX })] });
+      await recent(h);
+      assert.ok(h.yields >= 3);
+    });
   });
 });

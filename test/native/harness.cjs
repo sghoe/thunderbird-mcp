@@ -459,7 +459,7 @@ async function startThunderbird({ mailboxes, extraPrefs, headless = true, authHe
     const textBlock = content.find((c) => c.type === "text");
     let parsed;
     try { parsed = textBlock ? JSON.parse(textBlock.text) : null; } catch { parsed = textBlock?.text; }
-    return { result: parsed, content };
+    return { result: parsed, content, isError: json.result?.isError === true };
   }
 
   // Local mbox databases are (re)built asynchronously on first access.
@@ -537,6 +537,8 @@ module.exports = {
   addonId,
   prefNamespace,
   runtimeSubdir,
+  pairClients,
+  readConnection,
   startSmtpSink,
   startProbeServer,
   buildProfile,

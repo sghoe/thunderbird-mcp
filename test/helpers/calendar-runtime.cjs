@@ -5,7 +5,6 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { ReadableStream } = require("node:stream/web");
 const vm = require("node:vm");
-// Registers a before() hook that loads the real core modules.
 const { Core } = require("./core-modules.cjs");
 const { makeTestClient } = require("./test-client.cjs");
 
@@ -435,7 +434,6 @@ function loadCalendarRuntime({
   vm.createContext(sandbox);
   vm.runInContext([
     ...names.map(constant),
-    snippet("// BEGIN CONTACT FIELD CONSTANTS", "// END CONTACT FIELD CONSTANTS"),
     snippet("// BEGIN OUTBOUND ATTACHMENT LIMITS", "// END OUTBOUND ATTACHMENT LIMITS"),
     snippet("function normalizeGetMessagesLimit(", "// BEGIN TOOL SCHEMA BUILDER"),
     snippet("// BEGIN FILTER SEARCH TERM HELPERS", "// END FILTER SEARCH TERM HELPERS"),

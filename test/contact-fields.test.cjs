@@ -4,39 +4,10 @@ const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
-const vm = require("node:vm");
+const { loadBuildTools } = require("./helpers/tool-contract.cjs");
+const { Core } = require("./helpers/core-modules.cjs");
 
-function loadContactFieldHelpers() {
-  const apiPath = path.resolve(__dirname, "../extension/mcp_server/api.js");
-  const source = fs.readFileSync(apiPath, "utf8");
-  const startMarker = "// BEGIN CONTACT FIELD HELPERS";
-  const endMarker = "// END CONTACT FIELD HELPERS";
-  const start = source.indexOf(startMarker);
-  const end = source.indexOf(endMarker);
-  assert.ok(start >= 0, "contact field helper start marker missing");
-  assert.ok(end > start, "contact field helper end marker missing");
-
-  const snippet = source.slice(start, end);
-  const sandbox = {};
-  vm.createContext(sandbox);
-  vm.runInContext(
-    `${snippet}
-this.contactFieldHelpers = {
-  normalizeContactBirthday,
-  contactBirthdayToVCard,
-  contactBirthdayToFlatParts,
-  validateContactFields,
-  readContactFields,
-  formatContact,
-  applyContactFields,
-  shouldSynthesizePhoneDisplayName,
-};`,
-    sandbox
-  );
-  return sandbox.contactFieldHelpers;
-}
-
-const helpers = loadContactFieldHelpers();
+const helpers = Core.contacts;
 
 function plain(value) {
   return JSON.parse(JSON.stringify(value));
@@ -570,13 +541,10 @@ describe("contact tool wiring", () => {
   );
 
   it("defines getContact as a UID-based read tool", () => {
-    const start = apiSource.indexOf('name: "getContact"');
-    const end = apiSource.indexOf('name: "createContact"', start);
-    assert.ok(start >= 0 && end > start, "getContact tool definition missing");
-    const definition = apiSource.slice(start, end);
-    assert.match(definition, /group: "contacts", crud: "read"/);
-    assert.match(definition, /contactId: \{ type: "string"/);
-    assert.match(definition, /required: \["contactId"\]/);
+    const tool = loadBuildTools(apiSource)().find(({ name }) => name === "getContact");
+    assert.deepEqual([tool.group, tool.crud], ["contacts", "read"]);
+    assert.equal(tool.inputSchema.properties.contactId.type, "string");
+    assert.deepEqual([...tool.inputSchema.required], ["contactId"]);
   });
 
   it("dispatches getContact through the existing UID lookup and shared formatter", () => {
@@ -589,7 +557,7 @@ describe("contact tool wiring", () => {
   });
 
   it("uses the shared full-contact formatter in searchContacts", () => {
-    assert.match(apiSource, /results\.push\(formatContact\(card, book\)\)/);
+    assert.match(apiSource, /results\.push\(Core\.contacts\.formatContact\(card, book\)\)/);
     assert.match(apiSource, /if \(card\.isMailList\) continue;\s*if \(card\.UID === contactId\)/);
   });
 });

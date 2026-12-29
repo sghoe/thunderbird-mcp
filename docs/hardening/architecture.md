@@ -41,10 +41,12 @@ direct HTTP client is held to the same rules.
 
 | Layer | Where | XPCOM | Tested |
 |---|---|---|---|
-| Contracts (tool names, input schemas) | `api.js` `buildTools()`; baseline `test/baseline/tools-v0.9.2.json` | constants only | `test/tool-contract.test.cjs` |
+| Contracts (tool names, input schemas, behaviour hints) | `core/tool-schemas.sys.mjs`; baseline `test/baseline/tools-v0.9.2.json` | constants only | `test/tool-contract.test.cjs` |
 | Policy (capabilities, per-call requirements) | `core/policy.sys.mjs` | **none** | `test/policy.test.cjs` (plain Node) |
 | Client registry (parse, validate, verify) | `core/client-registry.sys.mjs`; adapter and management API in `api.js` | **none** (hashing/randomness in the adapter) | `test/client-registry.test.cjs`, native `stage4-clients.native.cjs` |
 | Decisions extracted in Stage 3 | `core/attachment-source.sys.mjs`, `core/reply-template.sys.mjs`, `core/calendar-kind.sys.mjs` | **none** | direct imports + snippet tests of the api.js callers |
+| Argument and result rules | `core/search-options.sys.mjs` (dates, order), `core/body-window.sys.mjs` (body limits) | **none** | `test/search-options.test.cjs` + callers |
+| Parsing and conversion | `core/raw-mime.sys.mjs` (stored message source), `core/contacts.sys.mjs` (contact fields, vCard) | **none** | direct imports, `raw-mime-*.test.cjs`, `contact-fields.test.cjs` |
 | Use cases and Thunderbird adapters | `api.js` | yes | vm snippet tests + native tests |
 | Transport | `api.js` HTTP handler, `httpd.sys.mjs`, `mcp-bridge.cjs` | yes | unit + native |
 | Trusted UI (pairing, rights) | `options.html` / `options.js` | WebExtension | unit + native UI test |
@@ -56,7 +58,8 @@ direct HTTP client is held to the same rules.
   `MailServices`, `NetUtil`, `fetch`, `globalThis`, `process`, …), must not
   import or re-export anything and must not compile code (`eval`,
   `Function`, `Reflect`, or any `.constructor` / `"constructor"` access such
-  as `(() => {}).constructor("...")`).
+  as `(() => {}).constructor("...")`). Pure standard globals such as
+  `TextDecoder` and `atob` are allowed.
 * Enforced twice: an ESLint block without those globals plus
   `no-restricted-globals`/`no-restricted-syntax` (`npm run lint`), and the
   zero-dependency `test/core-boundary.test.cjs` (lexical check, and each
@@ -101,6 +104,7 @@ alias has no content access and holds no secrets or runtime configuration.
 
 Larger pure parts still live in `api.js` and are tested through vm snippets:
 the attachment path policy (duplicated in `mcp-bridge.cjs`, kept identical by
-`test/validation.test.cjs`), raw MIME parsing, HTML-to-Markdown conversion,
-filter vocabulary, schema validation. They move to `core/` one at a time, each
-with its tests switched to direct imports, without behaviour changes.
+`test/validation.test.cjs`), HTML-to-Markdown conversion, filter vocabulary,
+schema validation. They move to `core/` one at a time, each with its tests
+switched to direct imports, without behaviour changes. Raw MIME parsing,
+contact formatting and the tool schemas have moved.

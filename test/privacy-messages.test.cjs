@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { Core } = require("./helpers/core-modules.cjs");
+const { Core, coreModuleExpression } = require("./helpers/core-modules.cjs");
 
 const source = fs.readFileSync(path.resolve(__dirname, "../extension/mcp_server/api.js"), "utf8");
 // Same marker assertions and VM loading pattern as validation.test.cjs.
@@ -77,6 +77,7 @@ function loadMessageTools({ mime = { contentType: "text/plain", body: "visible" 
     snippet("MESSAGE TEXT CONVERSION"), snippet("RAW MIME PARSING HELPERS"),
     snippet("RAW MIME ATTACHMENT HELPERS"), snippet("INLINE IMAGE CONTENT HELPERS"),
     snippet("INLINE ATTACHMENT BASE64 HELPERS"), snippet("ENCRYPTED MESSAGE GUARD"),
+    snippet("ATTACHMENT EXPORT DIRECTORY"),
     snippet("MESSAGE READ TOOLS"), snippet("REPLY TOOL"), snippet("FORWARD TOOL"),
   ].join("\n"), sandbox);
   // The production stream reader is loaded with its helper block; serve the fixture instead.
@@ -720,7 +721,7 @@ describe("Encryption classification before raw output or body fallback", () => {
     }
     it(`preserves body-leading blank lines after empty headers, newline=${JSON.stringify(newline)}`, () => {
       const { api } = loadMessageTools();
-      const split = api.findRawMimeHeaderBodySplit(`${newline}${newline}Hello`);
+      const split = Core.rawMime.findRawMimeHeaderBodySplit(`${newline}${newline}Hello`);
       assert.equal(split.header, "");
       assert.equal(split.body, `${newline}Hello`);
     });
@@ -861,12 +862,18 @@ describe("Message text conversion", () => {
     assert.equal(vm.runInContext("typeof atob + ',' + typeof btoa + ',' + typeof TextDecoder", sandbox), "undefined,undefined,undefined");
     vm.runInContext([
       snippet("EXPERIMENT GLOBAL IMPORTS"),
-      snippet("INLINE IMAGE CONTENT HELPERS"), snippet("RAW MIME PARSING HELPERS"),
+      snippet("INLINE IMAGE CONTENT HELPERS"),
+      `const Core = { rawMime: ${coreModuleExpression("raw-mime")} };`,
     ].join("\n"), sandbox);
     assert.equal(sandbox.encodeByteStringToBase64("\x00\x80\xff"), "AID/");
     const mime = "Content-Type: text/plain; charset=utf-8\nContent-Transfer-Encoding: base64\n\nw6k=";
-    assert.equal(sandbox.extractBodyPartFromRawMime(mime, "text").text, "é");
-    assert.equal(sandbox.decodeRawMimeExtendedParameter("utf-8''caf%C3%A9.txt"), "café.txt");
+    const { rawMime } = vm.runInContext("Core", sandbox);
+    assert.equal(rawMime.extractBodyPartFromRawMime(mime, "text").text, "é");
+    const named = [
+      'Content-Type: multipart/mixed; boundary="b"', "", "--b",
+      "Content-Type: application/pdf", "Content-Disposition: attachment; filename*=utf-8''caf%C3%A9.pdf", "", "x", "--b--", "",
+    ].join("\n");
+    assert.equal(rawMime.parseAttachmentPartsFromRawMime(named)[0].filename, "café.pdf");
   });
 
   it("warns on failed global imports and continues loading with HTML failing closed", () => {
@@ -2146,5 +2153,61 @@ describe("Clear-signed mail with the encrypted-message preference off", () => {
     const values = [...source.matchAll(/examineEncryptedParts\s*:\s*([^\s},]+)/g)].map(match => match[1]);
     assert.equal(values.length, 3);
     for (const value of values) assert.equal(value, "allowEncrypted");
+  });
+});
+
+describe("Body length limit", () => {
+  const mime = (body) => ({ contentType: "text/plain", body, allUserAttachments: [] });
+
+  it("returns the body in windows that add up to the whole text", async () => {
+    const body = "0123456789";
+    const { api } = loadMessageTools({ mime: mime(body) });
+    const read = (maxBodyChars, bodyOffset) => api.getMessage("message-1", "folder", false, "text", false, false, maxBodyChars, bodyOffset);
+    const whole = await read();
+    for (const field of ["bodyLength", "bodyOffset", "bodyTruncated", "nextBodyOffset"]) assert.equal(field in whole, false, field);
+    const first = await read(4);
+    assert.equal(first.bodyLength, whole.body.length);
+    assert.equal(first.bodyTruncated, true);
+    let text = first.body;
+    let next = first.nextBodyOffset;
+    while (next !== undefined) {
+      const page = await read(4, next);
+      assert.equal(page.bodyOffset, next);
+      text += page.body;
+      next = page.nextBodyOffset;
+    }
+    assert.equal(text, whole.body);
+  });
+
+  it("refuses an invalid limit before the message is looked up", async () => {
+    const { api } = loadMessageTools({ mime: mime("text") });
+    api.findMessage = () => assert.fail("must not look up the message");
+    assert.match((await api.getMessage("message-1", "folder", false, "text", false, false, 0)).error, /Invalid maxBodyChars/);
+    assert.match((await api.getMessage("message-1", "folder", false, "text", false, false, 5, -1)).error, /Invalid bodyOffset/);
+  });
+
+  it("refuses an invalid limit for getMessages as a whole", async () => {
+    const { api } = loadMessageTools({ mime: mime("text") });
+    const result = await api.getMessages([{ messageId: "message-1", folderPath: "folder" }], false, "text", false, 0);
+    assert.match(result.error, /Invalid maxBodyChars/);
+  });
+
+  it("applies to every message of getMessages, and never to withheld placeholders or raw source", async () => {
+    const clear = loadMessageTools({ mime: mime("0123456789") });
+    const many = await clear.api.getMessages([{ messageId: "message-1", folderPath: "folder" }], false, "text", false, 3);
+    assert.equal(many.messages[0].bodyTruncated, true);
+    assert.equal(many.messages[0].nextBodyOffset, 3);
+    const withheld = loadMessageTools({ mime: encryptedTrees[0] });
+    const placeholder = await withheld.api.getMessage("message-1", "folder", false, "text", false, false, 5);
+    assert.match(placeholder.body, /Encrypted message content withheld/);
+    assert.equal(placeholder.bodyTruncated, undefined);
+  });
+});
+
+describe("Exceptions while reading a message", () => {
+  it("answer with a stable error instead of leaving the call open", async () => {
+    const { api } = loadMessageTools({ mime: { contentType: "text/plain", body: "x", get allUserAttachments() { throw new Error("/private/path"); } } });
+    const result = await api.getMessage("message-1", "folder", false, "text");
+    assert.equal(result.error, "Failed to get message");
   });
 });

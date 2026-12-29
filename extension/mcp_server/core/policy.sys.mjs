@@ -145,17 +145,17 @@ const TOOL_RULES = {
     args: {
       query: null, folderPath: null, startDate: null, endDate: null, maxResults: null, offset: null,
       sortOrder: null, unreadOnly: null, flaggedOnly: null, tag: null, includeSubfolders: null,
-      countOnly: null, searchBody: null, dedupByMessageId: null,
+      countOnly: null, searchBody: null, dedupByMessageId: null, format: null,
     },
   },
   getRecentMessages: {
     base: ["mail.metadata", "mail.body"],
-    args: { folderPath: null, daysBack: null, maxResults: null, offset: null, unreadOnly: null, flaggedOnly: null, includeSubfolders: null },
+    args: { folderPath: null, daysBack: null, maxResults: null, offset: null, unreadOnly: null, flaggedOnly: null, includeSubfolders: null, format: null },
   },
   getMessage: {
     base: ["mail.metadata", "mail.body"],
     args: {
-      messageId: null, folderPath: null,
+      messageId: null, folderPath: null, maxBodyChars: null, bodyOffset: null,
       bodyFormat: htmlFormat,
       rawSource: (v) => (notFalse(v) ? ["mail.raw"] : []),
       saveAttachments: (v) => (notFalse(v) ? ["attachments.export"] : []),
@@ -165,12 +165,13 @@ const TOOL_RULES = {
   getMessages: {
     base: ["mail.metadata", "mail.body"],
     args: {
-      messages: null,
+      messages: null, maxBodyChars: null,
       bodyFormat: htmlFormat,
       rawSource: (v) => (notFalse(v) ? ["mail.raw"] : []),
       saveAttachments: (v) => (notFalse(v) ? ["attachments.export"] : []),
     },
   },
+  listTags: { base: ["mail.metadata"], args: {} },
   displayMessage: { base: ["gui.display"], args: { messageId: null, folderPath: null, displayMode: null } },
   updateMessage: {
     // Even a no-op call reveals whether a message exists.
@@ -312,6 +313,8 @@ const TOOL_RULES = {
       completed: null, percentComplete: null, priority: null,
     },
   },
+  // Like deleteEvent: assigned tasks need calendar.schedule at runtime.
+  deleteTask: { base: ["calendar.read", "calendar.write"], args: { taskId: null, calendarId: null } },
 };
 
 export function knownTools() {

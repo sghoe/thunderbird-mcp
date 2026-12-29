@@ -118,7 +118,8 @@ export default [
     languageOptions: {
       ecmaVersion: "latest",
       sourceType: "module",
-      globals: { ...globals.es2024 },
+      // Pure functions of the shared module global, used to decode raw MIME.
+      globals: { ...globals.es2024, TextDecoder: "readonly", atob: "readonly" },
     },
     rules: {
       "no-undef": "error",

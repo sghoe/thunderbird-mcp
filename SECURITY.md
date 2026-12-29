@@ -15,7 +15,7 @@ finding is to upgrade to the current release.
 
 **Please do not file a public GitHub issue for security findings.**
 
-Use GitHub's [private vulnerability reporting](https://github.com/TKasperczyk/thunderbird-mcp/security/advisories/new)
+Use GitHub's [private vulnerability reporting](https://github.com/sghoe/thunderbird-mcp/security/advisories/new)
 on this repository. That route:
 
 - keeps the report private until a fix is available,

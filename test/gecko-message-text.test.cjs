@@ -7,6 +7,7 @@ const os = require("node:os");
 const path = require("node:path");
 const net = require("node:net");
 const { spawn } = require("node:child_process");
+const { coreModuleExpression } = require("./helpers/core-modules.cjs");
 const { setTimeout: delay } = require("node:timers/promises");
 
 const source = fs.readFileSync(path.resolve(__dirname, "../extension/mcp_server/api.js"), "utf8");
@@ -255,7 +256,8 @@ test("real Gecko Experiment globals and message text conversion", {
   const session = await client.command("WebDriver:NewSession", { capabilities: { alwaysMatch: {} } });
   t.diagnostic(`Thunderbird ${session.capabilities.browserVersion}: real DOMParser in an isolated system sandbox`);
   await client.command("Marionette:SetContext", { value: "chrome" });
-  const production = [
+  const core = `const Core = { rawMime: ${coreModuleExpression("raw-mime")} };\n`;
+  const production = core + [
     "EXPERIMENT GLOBAL IMPORTS", "MCP TEXT SANITIZATION", "MESSAGE TEXT CONVERSION",
     "RAW MIME PARSING HELPERS", "ENCRYPTED MESSAGE GUARD",
   ].map(snippet).join("\n");

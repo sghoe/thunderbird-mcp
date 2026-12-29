@@ -125,7 +125,9 @@ describe("filter register and revocation (native)", { skip: !h.thunderbirdBinary
         await new Promise(r => setTimeout(r, 50));
       }
       const item = [...doc.querySelectorAll("#clientList li")].find(li => li.textContent.includes("rule-maker"));
-      [...item.querySelectorAll("button")].find(b => b.textContent === "Revoke").click();
+      const revoke = [...item.querySelectorAll("button")].find(b => b.textContent === "Revoke");
+      revoke.click();
+      revoke.click(); // the confirmation
       for (let i = 0; i < 200; i++) {
         const text = doc.getElementById("clientStatus").textContent;
         if (text.includes("Revoked")) return text;

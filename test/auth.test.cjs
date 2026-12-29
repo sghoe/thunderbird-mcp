@@ -25,6 +25,7 @@ let CONN_DIR;
 let CONN_FILE;
 let BRIDGE_ENV;
 const DEFAULT_TOKEN = 'f'.repeat(64);
+const RETRY_DELAY_MS = 200;
 
 beforeEach(() => {
   // Outgoing attachment fixtures need a path the policy allows. Every
@@ -33,7 +34,10 @@ beforeEach(() => {
   CONN_FILE = path.join(CONN_DIR, 'connection.json');
   // A missing/invalid pin must never fall through to a running instance.
   // Every paired client brings its own token; the discovery file has none.
-  BRIDGE_ENV = { ...process.env, THUNDERBIRD_MCP_CONNECTION_FILE: CONN_FILE, THUNDERBIRD_MCP_TOKEN: DEFAULT_TOKEN };
+  BRIDGE_ENV = {
+    ...process.env, THUNDERBIRD_MCP_CONNECTION_FILE: CONN_FILE, THUNDERBIRD_MCP_TOKEN: DEFAULT_TOKEN,
+    THUNDERBIRD_MCP_RETRY_DELAY_MS: String(RETRY_DELAY_MS),
+  };
   delete BRIDGE_ENV.THUNDERBIRD_MCP_TOKEN_FILE;
 });
 
@@ -711,10 +715,10 @@ describe('Auth: bridge retry then fail', () => {
     TEST_PORT = server.address().port;
 
     try {
-      // Write the connection file after 2 seconds (bridge retries every 1s)
+      // Write the connection file while the bridge is still retrying.
       setTimeout(() => {
         writeTestConnectionInfo(TEST_PORT, TEST_TOKEN);
-      }, 2000);
+      }, 2 * RETRY_DELAY_MS);
 
       const response = await sendToBridge({
         jsonrpc: '2.0',
@@ -731,6 +735,104 @@ describe('Auth: bridge retry then fail', () => {
   });
 });
 
+
+describe('Bridge tool list announcement', () => {
+  // Starts a bridge and resolves with its next output lines on demand.
+  function openBridge() {
+    const child = spawn(process.execPath, [BRIDGE_PATH], { stdio: ['pipe', 'pipe', 'pipe'], env: BRIDGE_ENV });
+    const lines = [];
+    const waiting = [];
+    let buffer = '';
+    child.stdout.on('data', data => {
+      buffer += data;
+      for (let i; (i = buffer.indexOf('\n')) >= 0; buffer = buffer.slice(i + 1)) lines.push(JSON.parse(buffer.slice(0, i)));
+      while (lines.length && waiting.length) waiting.shift()(lines.shift());
+    });
+    return {
+      child,
+      send: message => child.stdin.write(JSON.stringify(message) + '\n'),
+      next: () => (lines.length ? Promise.resolve(lines.shift()) : new Promise(resolve => waiting.push(resolve))),
+      pending: lines,
+    };
+  }
+  const list = { jsonrpc: '2.0', id: 1, method: 'tools/list' };
+  const exited = child => new Promise(resolve => child.once('exit', resolve));
+
+  it('announces the tools once Thunderbird becomes reachable', { timeout: 20000 }, async () => {
+    const server = http.createServer((_req, res) => res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { tools: [] } })));
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const bridge = openBridge();
+    try {
+      bridge.send(list);
+      assert.match((await bridge.next()).error.message, /Connection discovery failed/);
+      writeTestConnectionInfo(server.address().port, DEFAULT_TOKEN);
+      assert.deepEqual(await bridge.next(), { jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
+      bridge.send(list);
+      assert.deepEqual((await bridge.next()).result, { tools: [] });
+      await new Promise(resolve => setTimeout(resolve, 400));
+      assert.deepEqual(bridge.pending, [], 'announced once');
+    } finally {
+      const done = exited(bridge.child);
+      bridge.child.stdin.end();
+      await done;
+      await new Promise(resolve => server.close(resolve));
+    }
+  });
+
+  // Answers each request with the next handler; the last one repeats.
+  async function withServer(handlers, check) {
+    let requests = 0;
+    const server = http.createServer((req, res) => handlers[Math.min(requests++, handlers.length - 1)](req, res));
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    writeTestConnectionInfo(server.address().port, DEFAULT_TOKEN);
+    const bridge = openBridge();
+    try {
+      await check(bridge, () => requests);
+    } finally {
+      const done = exited(bridge.child);
+      bridge.child.stdin.end();
+      await done;
+      await new Promise(resolve => server.close(resolve));
+    }
+  }
+  const drop = req => req.socket.destroy();
+
+  it('does not keep asking with a refused token', { timeout: 20000 }, async () => {
+    const refuse = (_req, res) => { res.statusCode = 403; res.end(JSON.stringify({ error: 'Invalid or missing auth token' })); };
+    await withServer([refuse], async (bridge, requests) => {
+      bridge.send(list);
+      assert.match((await bridge.next()).error.message, /403/);
+      const asked = requests();
+      await new Promise(resolve => setTimeout(resolve, 1500));
+      assert.equal(requests(), asked);
+    });
+  });
+
+  it('keeps looking after a dropped connection', { timeout: 20000 }, async () => {
+    const answer = (_req, res) => res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { tools: [] } }));
+    await withServer([drop, drop, answer], async (bridge) => {
+      bridge.send(list);
+      assert.ok((await bridge.next()).error);
+      assert.equal((await bridge.next()).method, 'notifications/tools/list_changed');
+    });
+  });
+
+  it('does not keep the bridge running after the client left', { timeout: 20000 }, async () => {
+    const bridge = openBridge();
+    const done = exited(bridge.child);
+    bridge.send(list);
+    assert.ok((await bridge.next()).error);
+    bridge.child.stdin.end();
+    assert.equal(await done, 0);
+  });
+
+  it('reports a failed tool call as a tool result', async () => {
+    const response = await sendToBridge({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'listAccounts', arguments: {} } });
+    assert.equal(response.id, 3);
+    assert.equal(response.result.isError, true);
+    assert.match(JSON.parse(response.result.content[0].text).error, /Connection discovery failed/);
+  });
+});
 
 describe('Bridge attachment dispatch', () => {
   it('refuses mixed attachments for every mail tool before forwarding to HTTP', async () => {
@@ -752,9 +854,10 @@ describe('Bridge attachment dispatch', () => {
             jsonrpc: '2.0', id: 1, method: 'tools/call',
             params: { name, arguments: { attachments: [valid, refused, missing], skipReview } },
           });
-          assert.equal(response.error?.code, -32602, name);
-          assert.ok(response.error.message.includes(refused), name);
-          assert.ok(response.error.message.includes(missing), name);
+          assert.equal(response.result?.isError, true, name);
+          const { error } = JSON.parse(response.result.content[0].text);
+          assert.ok(error.includes(refused), name);
+          assert.ok(error.includes(missing), name);
         }
       }
       assert.equal(requests, 0);
@@ -780,8 +883,8 @@ describe('Bridge attachment dispatch', () => {
             jsonrpc: '2.0', id: 1, method: 'tools/call',
             params: { name, arguments: { attachments: JSON.stringify([file]), skipReview } },
           });
-          assert.equal(response.error?.code, -32602, name);
-          assert.match(response.error.message, /attachments must be an array/, name);
+          assert.equal(response.result?.isError, true, name);
+          assert.match(response.result.content[0].text, /attachments must be an array/, name);
         }
       }
       assert.equal(requests, 0);
@@ -813,7 +916,7 @@ describe('Bridge attachment dispatch', () => {
         name: 'report.txt', contentType: 'text/plain', base64: Buffer.from('draft attachment').toString('base64'),
       }]);
       fs.truncateSync(file, 18 * 1024 * 1024 + 1);
-      assert.match((await sendToBridge(message)).error.message, /Attachment too large/);
+      assert.match((await sendToBridge(message)).result.content[0].text, /Attachment too large/);
       assert.equal(received.length, 1);
     } finally {
       await new Promise(resolve => server.close(resolve));

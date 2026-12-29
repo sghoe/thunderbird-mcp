@@ -105,6 +105,14 @@ export function newClient({ id, verifier, createdAt, settings }) {
     calendars: settings.calendars, addressBooks: settings.addressBooks };
 }
 
+// Whether a settings change takes away the right to have automatic sending
+// rules, or an account such rules may depend on.
+export function losesSendingScope(before, after) {
+  return before.capabilities.includes("filters.autosend") &&
+    (!after.capabilities.includes("filters.autosend") ||
+      before.accounts.some((account) => !after.accounts.includes(account)));
+}
+
 // Finds the client for a presented token's verifier. `equals` must compare
 // in constant time; every stored verifier is compared.
 export function findClientByVerifier(clients, verifier, equals) {
