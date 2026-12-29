@@ -53,6 +53,9 @@ jobs:
         run: npm install --no-package-lock --ignore-scripts
       - name: Lint
         run: npm run lint
+      # Its ESLint test is skipped where the dev dependencies are missing.
+      - name: Check the core module boundary with ESLint
+        run: node --test test/core-boundary.test.cjs
 
   version-sync:
     runs-on: ubuntu-latest

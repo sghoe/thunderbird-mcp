@@ -25,6 +25,16 @@ const FORBIDDEN = [
 const CONSTRUCTOR_ACCESS = /(^|[^\w$])constructor(?![\w$])/m;
 const CONSTRUCTOR_STRING = /(["'`])constructor\1/;
 
+// `npm test` needs no installed packages; CI runs this file in the lint job too.
+function eslintInstalled() {
+  try {
+    require.resolve("eslint");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // Removes comments, string/template literals and regex literals so only
 // code identifiers remain. Template ${...} expressions are kept as code.
 function codeOnly(src) {
@@ -153,7 +163,7 @@ describe("core module boundary", () => {
     }
   });
 
-  it("ESLint rejects forbidden globals and constructor-based dynamic code in core modules", async () => {
+  it("ESLint rejects forbidden globals and constructor-based dynamic code in core modules", { skip: !eslintInstalled() && "eslint is not installed" }, async () => {
     const { ESLint } = require("eslint");
     const eslint = new ESLint({ cwd: path.resolve(__dirname, "..") });
     const filePath = path.join(CORE_DIR, "boundary-probe.sys.mjs");

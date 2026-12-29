@@ -19,6 +19,7 @@ Keep that directory separate from Thunderbird's temporary directory. For linting
 ```sh
 npm install --no-package-lock --ignore-scripts
 npx eslint .
+node --test test/core-boundary.test.cjs   # includes one test that needs ESLint
 ```
 
 For Experiment API changes, follow the existing marker + `node:vm` tests that execute production code with Thunderbird services stubbed. Note any manual Thunderbird checks and the version/channel used in your PR.
