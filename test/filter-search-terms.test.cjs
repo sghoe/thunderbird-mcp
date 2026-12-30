@@ -1896,6 +1896,33 @@ describe("filter sending requires an explicit preference", () => {
     }
   });
 
+  it("disables a rule whose texts could no longer be written, but does not enable it", () => {
+    const h = makeFilterHarness({ allowSend: true });
+    h.seed({ name: "Odd \\ name" });
+    const disabled = h.api.updateFilter("account", 0, undefined, false);
+    assert.equal(disabled.success, true, disabled.error);
+    assert.equal(h.filterList.filters[0].enabled, false);
+    assert.ok(h.api.updateFilter("account", 0, undefined, true).error);
+    assert.equal(h.filterList.filters[0].enabled, false);
+  });
+
+  it("names a rule only to clients that may list rules", () => {
+    for (const [granted, name] of [[["filters.manage", "filters.foreign"], "filter 0"], [["filters.read", "filters.manage", "filters.foreign"], "Private rule"]]) {
+      const h = makeFilterHarness({ granted: [...granted, "mail.flag", "mail.metadata"] });
+      h.seed({ name: "Private rule" });
+      h.seed({ name: "Second" });
+      const moved = h.api.reorderFilters("account", 0, 1);
+      assert.equal(moved.name, name, moved.error);
+      h.api.reorderFilters("account", 1, 0);
+      assert.equal(h.api.deleteFilter("account", 0).deleted, name);
+      const foreign = makeFilterHarness({ granted: granted.filter((c) => c !== "filters.foreign"), registered: () => false });
+      foreign.seed({ name: "Private rule" });
+      const refused = foreign.api.deleteFilter("account", 0).error;
+      assert.match(refused, /was not created through MCP/);
+      assert.equal(refused.includes("Private rule"), granted.includes("filters.read"));
+    }
+  });
+
   it("permits a pure disable and safe action replacement on an existing sending rule", () => {
     const h = makeFilterHarness();
     h.seed({ actions: [{ type: "forward", value: "target@example.invalid" }] });
@@ -2181,7 +2208,7 @@ describe("stored filter actions need the calling client's capabilities", () => {
     const h = makeFilterHarness({ granted: [] });
     h.seed({ name: "Flag", actions: [{ type: "markRead" }] });
     const result = h.api.applyFilters("account", h.folder.URI);
-    assertBlocked(h, result, [{ name: "Flag", reason: "missing-capability" }]);
+    assertBlocked(h, result, [{ name: "filter 0", reason: "missing-capability" }]); // may not list names
   });
 
   it("updateFilter refuses to enable, rename or widen a rule with ungranted actions", () => {
@@ -2207,7 +2234,7 @@ describe("stored filter actions need the calling client's capabilities", () => {
   }
 
   it("Delete rules need mail.deletePermanent where they delete permanently", () => {
-    const granted = ["filters.manage", "filters.run", "mail.delete", "mail.metadata"];
+    const granted = ["filters.read", "filters.manage", "filters.run", "mail.delete", "mail.metadata"];
     const { getAccessibleFolder } = trashAwareFolders();
     const h = makeFilterHarness({ granted, getAccessibleFolder });
     h.ci.nsMsgFolderFlags = { Trash: 0x100 };
@@ -2221,7 +2248,7 @@ describe("stored filter actions need the calling client's capabilities", () => {
   });
 
   it("Delete rules on IMAP without move-to-Trash need mail.deletePermanent", () => {
-    const granted = ["filters.manage", "filters.run", "mail.delete", "mail.metadata"];
+    const granted = ["filters.read", "filters.manage", "filters.run", "mail.delete", "mail.metadata"];
     const h = makeFilterHarness({ granted });
     const server = h.folder.server;
     h.folder.isSpecialFolder = () => false;
@@ -2374,7 +2401,7 @@ describe("stored filter actions need the calling client's capabilities", () => {
   });
 
   it("Delete rules on Exchange and unknown server types need mail.deletePermanent", () => {
-    const granted = ["filters.manage", "filters.run", "mail.delete", "mail.metadata"];
+    const granted = ["filters.read", "filters.manage", "filters.run", "mail.delete", "mail.metadata"];
     const h = makeFilterHarness({ granted });
     h.folder.server.type = "ews";
     const conditions = [{ attrib: "subject", op: "contains", value: "x" }];
@@ -2469,7 +2496,9 @@ describe("stored filter actions need the calling client's capabilities", () => {
       otherList.getFilterAt = () => periodic;
       const conditions = [{ attrib: "subject", op: "contains", value: "x" }];
       const created = h.api.createFilter("account", "Copy over", true, undefined, conditions, [{ type: "copyToFolder", value: "local://other/Inbox" }]);
-      assert.match(created.error, /periodic filter "Other periodic forward"/);
+      // Its account is not shared with the client, so the rule stays unnamed.
+      assert.match(created.error, /the periodic filter runs over the Inbox again/);
+      assert.doesNotMatch(created.error, /Other periodic forward/);
     });
 
     it("only Inbox folders count for periodic rules (PeriodicFilterManager)", () => {
@@ -2559,13 +2588,13 @@ describe("stored filter actions need the calling client's capabilities", () => {
     assert.match(subject.error, /mail\.metadata/);
     h.seed({ name: "Stored body rule", conditions: [{ attrib: "body", op: "contains", value: "cobalt" }] });
     const applied = h.api.applyFilters("account", h.folder.URI);
-    assertBlocked(h, applied, [{ name: "Stored body rule", reason: "missing-capability" }]);
+    assertBlocked(h, applied, [{ name: "filter 0", reason: "missing-capability" }]);
     // Unknown (add-on custom) condition attributes count as body access.
     const custom = makeFilterHarness({ granted: [...granted, "mail.metadata"] });
     const rule = custom.seed({ name: "Custom condition" });
     rule.searchTerms[0].attrib = 9999;
     const customRun = custom.api.applyFilters("account", custom.folder.URI);
-    assertBlocked(custom, customRun, [{ name: "Custom condition", reason: "missing-capability" }]);
+    assertBlocked(custom, customRun, [{ name: "filter 0", reason: "missing-capability" }]);
     // Custom-header conditions only read headers: mail.metadata suffices.
     const header = makeFilterHarness({ granted: [...granted, "mail.metadata"] });
     const listId = header.api.createFilter("account", "List rule", true, undefined, [{ attrib: "otherHeader", op: "contains", value: "x", header: "List-Id" }], markRead);

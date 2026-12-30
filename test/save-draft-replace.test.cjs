@@ -56,7 +56,11 @@ function loadDraftTools(options = {}) {
     Ci,
     Components: { isSuccessCode: status => status === 0 },
     ChromeUtils: { generateQI: () => () => {} },
-    MailServices: { accounts: { accounts: [{ key: "account-1", identities: [identity] }] } },
+    MailServices: {
+      accounts: { accounts: [{ key: "account-1", identities: [identity] }] },
+      headerParser: { makeMimeAddress: (name, email) => (name ? `${name} <${email}>` : email) },
+    },
+    getIdentityAutoRecipientHeader: () => "",
     console,
     Cc: {
       "@mozilla.org/messengercompose/composeparams;1": { createInstance: () => ({}) },

@@ -56,6 +56,7 @@ class CalendarDate {
     this.timezone = timezone;
   }
 
+  getInTimezone(timezone) { return Object.assign(this.clone(), { timezone }); }
   compare(other) { return Math.sign(this.nativeTime - other.nativeTime); }
   clone() { return Object.assign(new CalendarDate(), this); }
   subtractDate(other) { return new CalendarDuration((this.nativeTime - other.nativeTime) / 1000000); }
@@ -110,6 +111,12 @@ class CalendarItem {
   getProperty(name) { return this.properties.get(name) ?? null; }
   setProperty(name, value) { this.properties.set(name, value); }
   deleteProperty(name) { this.properties.delete(name); }
+  // CalItemBase: the plain text replaces the HTML form kept in ALTREP.
+  get descriptionText() { return this.getProperty("DESCRIPTION"); }
+  set descriptionText(text) {
+    this.setProperty("DESCRIPTION", text || null);
+    this.altrep = null;
+  }
   getCategories() { return this.categories.slice(); }
   setCategories(categories) { this.categories = Array.from(categories); }
   getAttendees() { return this.attendees.slice(); }
@@ -358,7 +365,10 @@ function loadCalendarRuntime({
     async deleteItem(item) { calls.deletes.push(item); },
   };
   const window = {
-    openDialog(_uri, _name, _features, args) { calls.dialogs.push({ kind: "event", ...args }); },
+    createEventWithDialog(targetCalendar, start, end, summary, event) {
+      assert.deepEqual([start, end, summary], [null, null, null]);
+      calls.dialogs.push({ kind: "event", calendar: targetCalendar, calendarEvent: event });
+    },
     createTodoWithDialog(targetCalendar, dueDate, _unused, todo) {
       calls.dialogs.push({ kind: "task", calendar: targetCalendar, dueDate, todo });
     },
@@ -442,6 +452,7 @@ function loadCalendarRuntime({
     snippet("// BEGIN MCP TEXT SANITIZATION", "// END MCP TEXT SANITIZATION"),
     snippet("// BEGIN TOOL SCHEMA BUILDER", "// END TOOL SCHEMA BUILDER"),
     snippet("// BEGIN TOOL SCHEMA VALIDATOR", "// END TOOL SCHEMA VALIDATOR"),
+    snippet("// BEGIN INLINE IMAGE CONTENT HELPERS", "// END INLINE IMAGE CONTENT HELPERS"),
     snippet("// BEGIN CALENDAR TOOLS", "// END CALENDAR TOOLS"),
     snippet("// BEGIN TOOL CALL DISPATCH", "// END TOOL CALL DISPATCH"),
     "this.prefNames = { PREF_ALLOWED_ACCOUNTS, PREF_BLOCK_SKIPREVIEW, PREF_ALLOW_ALL_CALENDARS };",

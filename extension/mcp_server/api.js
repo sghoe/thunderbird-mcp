@@ -479,6 +479,8 @@ const SENSITIVE_ATTACHMENT_PATTERNS = [
   /\.key$/,
   /\.asc$/,
   /\.gpg$/,
+  /\.(ppk|p8|pkcs12|jks|keystore|kdb|ovpn)$/,
+  /\.tfstate(\.backup)?$/,
   // Linux / macOS system directories
   /^\/etc\//,
   /^\/proc\//,
@@ -501,6 +503,14 @@ const SENSITIVE_ATTACHMENT_PATTERNS = [
   /\/\.(?:thunderbird|icedove)(\/|$)/,
   /\/library\/thunderbird(\/|$)/,
   /\/appdata\/roaming\/thunderbird(\/|$)/,
+  // The same data in a profile or mail folder stored elsewhere.
+  /\/[a-z0-9]{8}\.default(-[^/]+)?(\/|$)/,
+  /\/imapmail(\/|$)/,
+  /\/mail\/local folders(\/|$)/,
+  /\/mail\/[^/]+\/(inbox|sent|drafts|templates|trash|junk|archives|unsent messages)(\.sbd\/|\/cur\/|$)/,
+  /\.msf$/,
+  /(^|\/)(abook(-\d+)?|history)\.(sqlite|mab)$/,
+  /(^|\/)global-messages-db\.sqlite$/,
 ];
 
 function getAttachmentExportPathInfo(attachmentPath, exportRoots = [], windows = false) {
@@ -1509,7 +1519,7 @@ function getFilterConditionRestriction(filter, { addressBooksRestricted = false 
   return null;
 }
 
-function validateFilterForWrite(filter, { onlyDisable = false, checkTargetFolder, addressBooksRestricted = false } = {}) {
+function validateFilterTexts(filter) {
   if (typeof filter.filterName !== "string" || !filter.filterName.length) {
     throw new Error("Filter name must be a non-empty string");
   }
@@ -1528,6 +1538,11 @@ function validateFilterForWrite(filter, { onlyDisable = false, checkTargetFolder
     validateFilterText(action.strValue, "Action string value");
     validateFilterText(action.customId, "Custom action identifier");
   }
+}
+
+function validateFilterForWrite(filter, { onlyDisable = false, checkTargetFolder, addressBooksRestricted = false } = {}) {
+  // Switching a rule off changes none of its texts, whatever they contain.
+  if (!onlyDisable) validateFilterTexts(filter);
   const restriction = getFilterActionRestriction(filter, {
     checkTargetFolder: onlyDisable ? undefined : checkTargetFolder,
   });
@@ -1571,7 +1586,11 @@ function isPrivacyOptInEnabled(prefName) {
 
 // BEGIN MCP TEXT SANITIZATION
 function stripInvisibleCharacters(text) {
-  return text.replace(/[\u200B\u2060\uFEFF\u202A-\u202E\u2066-\u2069\u{E0000}-\u{E007F}]/gu, "");
+  return text
+    .replace(/[\u00AD\u180E\u200B\u200E\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF\u{E0000}-\u{E007F}]/gu, "")
+    // Variation selectors can encode hidden text. Only the uses that change
+    // what is shown stay: one after an emoji (or symbol) or an ideograph.
+    .replace(/(?<![\p{Extended_Pictographic}\p{Emoji}])[\uFE0E\uFE0F]|[\uFE00-\uFE0D]|(?<!\p{Ideographic})[\u{E0100}-\u{E01EF}]/gu, "");
 }
 
 function sanitizeToolResultText(value, key = "") {
@@ -2207,6 +2226,17 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             }
 
             // BEGIN SEARCH RESULT HELPERS
+            /** The Cc header as readable text; unlike To, the database has no decoded form of it. */
+            function decodedCcList(msgHdr) {
+              const raw = msgHdr.ccList || "";
+              if (!raw.includes("=?")) return raw;
+              try {
+                return MailServices.mimeConverter.decodeMimeHeader(raw, null, false, true) ?? raw;
+              } catch {
+                return raw;
+              }
+            }
+
             /**
              * Apply offset-based pagination to a sorted results array.
              * Removes the internal _dateTs property from each result.
@@ -2357,7 +2387,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                       subject: msgHdr.mime2DecodedSubject || msgHdr.subject,
                       author: msgHdr.mime2DecodedAuthor || msgHdr.author,
                       recipients: msgHdr.mime2DecodedRecipients || msgHdr.recipients,
-                      ccList: msgHdr.ccList,
+                      ccList: decodedCcList(msgHdr),
                       date: msgHdr.date ? new Date(msgHdr.date / 1000).toISOString() : null,
                       folder: folder.prettyName,
                       folderPath: folder.URI,
@@ -3476,11 +3506,13 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 
             // BEGIN REPLY RECIPIENTS
             function splitAddressHeader(header) {
-              return (header || "").match(/(?:[^,"]|"[^"]*")+/g) || [];
+              // A quoted name may contain commas and escaped quotes.
+              return (header || "").match(/(?:[^,"\\]|\\.|"(?:[^"\\]|\\.)*")+/g) || [];
             }
 
             function extractAddressEmail(address) {
-              return (address.match(/<([^>]+)>/)?.[1] || address.trim()).toLowerCase();
+              // The last <...>: the name before it is the sender's text.
+              return (address.match(/<([^<>]+)>[^<>]*$/)?.[1] || address.trim()).toLowerCase();
             }
 
             function mergeAddressHeaders(...headers) {
@@ -3574,6 +3606,15 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 }
               }
               return { to, cc: replyAll ? getReplyAllCcRecipients(msgHdr, folder) : "" };
+            }
+
+            // The thread of a direct reply: the original's References and the
+            // original itself. Thunderbird shortens an overlong list.
+            function replyReferences(msgHdr) {
+              const ids = [];
+              for (let i = 0; i < (msgHdr.numReferences || 0); i++) ids.push(msgHdr.getStringReference(i));
+              ids.push(msgHdr.messageId);
+              return [...new Set(ids.filter(Boolean))].map(id => `<${id}>`).join(" ");
             }
             // END REPLY RECIPIENTS
 
@@ -4208,6 +4249,20 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               });
             }
 
+            // What the compose window takes from the identity: sender,
+            // organization, Reply-To and the automatic Cc/Bcc.
+            function applyIdentityHeaders(composeFields, identity) {
+              if (identity.email) {
+                composeFields.from = MailServices.headerParser.makeMimeAddress(identity.fullName || "", identity.email);
+              }
+              if (identity.organization) composeFields.organization = identity.organization;
+              if (identity.replyTo) composeFields.replyTo = identity.replyTo;
+              for (const kind of ["cc", "bcc"]) {
+                const automatic = getIdentityAutoRecipientHeader(identity, kind);
+                if (automatic) composeFields[kind] = mergeAddressHeaders(composeFields[kind], automatic);
+              }
+            }
+
             function sendMessageDirectlyUnreleased(composeFields, identity, attachDescs, originalMsgURI, compType, deliverMode, bodyType) {
               if (!identity) {
                 return Promise.resolve({ error: "No identity available for direct send" });
@@ -4216,6 +4271,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               const mode = deliverMode ?? Ci.nsIMsgCompDeliverMode.Now;
               const endToEnd = endToEndRestriction(identity, mode);
               if (endToEnd) return Promise.resolve({ error: endToEnd });
+              applyIdentityHeaders(composeFields, identity);
               // A sent copy lands in the identity's Sent (FCC) folder, possibly in
               // another account; refuse before anything is sent. (Drafts are
               // authorized separately by the callers.)
@@ -4297,17 +4353,6 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 try {
                   const msgSend = Cc["@mozilla.org/messengercompose/send;1"]
                     .createInstance(Ci.nsIMsgSend);
-
-                  // Populate sender fields from identity (normally done by compose window)
-                  if (identity.email) {
-                    const name = identity.fullName || "";
-                    composeFields.from = name
-                      ? `"${name}" <${identity.email}>`
-                      : identity.email;
-                  }
-                  if (identity.organization) {
-                    composeFields.organization = identity.organization;
-                  }
 
                   // Add attachments to composeFields (works in all TB versions)
                   for (const att of descsToMsgAttachments(attachDescs)) {
@@ -4473,6 +4518,8 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             // BEGIN MESSAGE TEXT CONVERSION
             const MAX_HTML_PARSE_BYTES = 2 * 1024 * 1024;
 
+            const MAX_NESTED_PREFIXES = 20;
+            const MAX_PREFIXED_TEXT = 4 * 1024 * 1024;
             const HTML_TRUNCATION_NOTE = "[Message body truncated at 2 MiB]";
 
             function truncateHtmlForParsing(html) {
@@ -4506,6 +4553,27 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               return block ? `\n\n${fence}\n${text.trim()}\n${fence}\n\n` : ` ${fence} ${text} ${fence} `;
             }
 
+            function hasUnreadableFont(style) {
+              const size = (style?.fontSize || "").trim();
+              return parseFloat(size) === 0 || (parseFloat(size) <= 1 && /^[\d.]+(px|pt)$/i.test(size));
+            }
+
+            // Newsletters often give a container font size 0 to close gaps and
+            // set the real size on the elements in it. Only text that keeps the
+            // container's size is invisible.
+            function removeInheritingText(node) {
+              for (const child of Array.from(node.childNodes)) {
+                if (child.nodeType === 3) {
+                  child.remove();
+                } else if (child.nodeType === 1) {
+                  const size = (child.style?.fontSize || "").trim();
+                  const ownSize = size ? /\d(px|pt|pc|cm|mm|in|q|rem|vw|vh)$|^(xx?-|xxx-)?(small|large)$|^medium$/i.test(size)
+                    : child.tagName.toLowerCase() === "font" && child.hasAttribute("size");
+                  if (!ownSize) removeInheritingText(child);
+                }
+              }
+            }
+
             function parseVisibleHtml(html) {
               const input = truncateHtmlForParsing(html);
               const doc = new DOMParser().parseFromString(input.html, "text/html");
@@ -4514,8 +4582,10 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 const style = node.style;
                 if (["script", "style", "head", "template"].includes(tag) || node.hasAttribute("hidden") ||
                     (style && ((style.display || "").toLowerCase() === "none" || (style.visibility || "").toLowerCase() === "hidden" ||
-                      parseFloat(style.fontSize) === 0 || parseFloat(style.opacity) === 0))) {
+                      parseFloat(style.opacity) === 0))) {
                   node.remove();
+                } else if (hasUnreadableFont(style)) {
+                  removeInheritingText(node);
                 }
               }
               return { doc, truncated: input.truncated };
@@ -4569,6 +4639,20 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               if (!html) return "";
               try {
                 const { doc, truncated } = parseVisibleHtml(html);
+
+                // Quotes and lists put a prefix before every line of their
+                // contents. Beyond these limits the text stays, but without
+                // further prefixes, so that nesting cannot multiply its size.
+                let nesting = 0;
+                function prefixedBlock(node, prefix) {
+                  nesting++;
+                  const text = walkChildren(node).trim();
+                  nesting--;
+                  if (nesting >= MAX_NESTED_PREFIXES) return text;
+                  const lines = text.split("\n");
+                  if (text.length + lines.length * prefix.length > MAX_PREFIXED_TEXT) return text;
+                  return lines.join("\n" + prefix);
+                }
 
                 function walkChildren(node) {
                   const parts = [];
@@ -4649,15 +4733,14 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                       return markdownCode(node.textContent, true);
                     }
                     case "blockquote": {
-                      const text = inner().trim();
-                      return "\n\n" + text.split("\n").map(l => "> " + l).join("\n") + "\n\n";
+                      return "\n\n> " + prefixedBlock(node, "> ") + "\n\n";
                     }
                     case "ul": case "ol": return "\n" + inner() + "\n";
                     case "li": {
                       const parent = node.parentElement;
                       const isOl = parent && parent.tagName.toLowerCase() === "ol";
                       const marker = isOl ? "1. " : "- ";
-                      return marker + inner().trim().replace(/\n/g, "\n" + " ".repeat(marker.length)) + "\n";
+                      return marker + prefixedBlock(node, " ".repeat(marker.length)) + "\n";
                     }
                     // Tables: extract text with spacing (email tables are usually layout)
                     case "table": return "\n\n" + inner().trim() + "\n\n";
@@ -4796,9 +4879,20 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
              * Handles both HTML input (entity-encodes non-ASCII) and plain text.
              */
             // BEGIN COMPOSE SIGNATURE HELPERS
+            // The compose editor may show line breaks of the source, so they
+            // become what HTML makes of them: spaces, or in <pre> line breaks.
+            function joinHtmlLines(html) {
+              let inPre = false;
+              return html.split(/(<\/?pre(?:\s[^<>]*)?>)/i).map((part, index) => {
+                if (index % 2) inPre = part[1] !== "/";
+                else if (inPre) return part.replace(/<[^<>]*>|\r\n?|\n/g, match => match[0] === "<" ? match.replace(/\r\n?|\n/g, " ") : "&#10;");
+                return part.replace(/\r\n?|\n/g, " ");
+              }).join("");
+            }
+
             function formatBodyHtml(body, isHtml) {
               if (isHtml) {
-                let text = (body || "").replace(/\n/g, '');
+                let text = joinHtmlLines(body || "");
                 text = [...text].map(c => c.codePointAt(0) > 127 ? `&#${c.codePointAt(0)};` : c).join('');
                 return text;
               }
@@ -5306,7 +5400,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
              * searchMessages. IMAP accounts need offline sync for body
              * indexing; without it only headers are searched.
              */
-            function glodaBodySearch(query, folderPath, options, maxResults, offset, unreadOnly, flaggedOnly, tag, countOnly, dedupByMessageId) {
+            function glodaBodySearch(query, folderPath, options, maxResults, offset, unreadOnly, flaggedOnly, tag, includeSubfolders, countOnly, dedupByMessageId) {
               // Gloda limits ranked candidates before excluding deleted/stale rows;
               // even a collection below that limit cannot prove completeness.
               const scan = { deadline: Date.now() + SEARCH_TIME_BUDGET_MS, truncated: true, glodaLimited: true };
@@ -5318,7 +5412,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               );
               const { startTs: startDateTs, endTs: endDateTs, sortOrder } = options;
 
-              // Resolve folder filter upfront -- match by URI prefix for subfolder inclusion
+              // Resolve folder filter upfront -- subfolders are those below its URI
               let folderFilterURI = null;
               if (folderPath) {
                 const result = getAccessibleFolder(folderPath);
@@ -5376,8 +5470,8 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                           if (!folder) continue;
                           if (!isFolderAccessible(folder)) continue;
 
-                          // Folder filter (URI prefix match includes subfolders)
-                          if (folderFilterURI && !folder.URI.startsWith(folderFilterURI)) continue;
+                          if (folderFilterURI && folder.URI !== folderFilterURI &&
+                              (includeSubfolders === false || !folder.URI.startsWith(`${folderFilterURI}/`))) continue;
 
                           // Date filters (timestamps in microseconds)
                           const msgDateTs = msgHdr.date || 0;
@@ -5510,7 +5604,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 	              if (searchBody) {
 	                if (!GlodaMsgSearcher) return { error: "Gloda full-text index is not available" };
 	                if (!query) return { error: "searchBody requires a non-empty query" };
-	                return glodaBodySearch(query, folderPath, options, maxResults, offset, unreadOnly, flaggedOnly, tag, countOnly, dedupByMessageId);
+	                return glodaBodySearch(query, folderPath, options, maxResults, offset, unreadOnly, flaggedOnly, tag, includeSubfolders, countOnly, dedupByMessageId);
 	              }
 	              const scan = { deadline: Date.now() + SEARCH_TIME_BUDGET_MS, truncated: false };
 	              const allowEncrypted = isPrivacyOptInEnabled(PREF_ALLOW_ENCRYPTED_MESSAGES);
@@ -5565,7 +5659,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   const subject = protectedText ? "" : (msgHdr.mime2DecodedSubject || msgHdr.subject || "").toLowerCase();
                   const author = (msgHdr.mime2DecodedAuthor || msgHdr.author || "").toLowerCase();
                   const recipients = (msgHdr.mime2DecodedRecipients || msgHdr.recipients || "").toLowerCase();
-                  const ccList = (msgHdr.ccList || "").toLowerCase();
+                  const ccList = decodedCcList(msgHdr).toLowerCase();
                   const preview = protectedText ? "" : (msgHdr.getStringProperty("preview") || "").toLowerCase();
                   const fieldValues = { subject, author, recipients, ccList };
                   const matches = fieldTarget
@@ -6064,6 +6158,33 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               event.organizer = organizer;
             }
 
+            // A date/time argument (or, without value, js itself) in Thunderbird's
+            // time zone, which may differ from the system's: a time without
+            // offset means Thunderbird's clock, any other names an instant.
+            const LOCAL_TIME_RE = /^\d{4}-\d{2}-\d{2}[T ][\d:.]+$/;
+            function calDateTime(js, value) {
+              const zone = cal.dtz.defaultTimezone;
+              return LOCAL_TIME_RE.test(String(value ?? "").trim())
+                ? cal.dtz.jsDateToDateTime(js, zone) // takes the clock digits
+                : cal.dtz.jsDateToDateTime(js).getInTimezone(zone);
+            }
+
+            // The calendar day an all-day argument names, plus addDays. A plain date
+            // (or UTC midnight, as listEvents returns it) means that day in every
+            // time zone; any other form means the local day of that time.
+            const ALL_DAY_RE = /^(\d{4})-(\d{2})-(\d{2})(?:T00:00(?::00(?:\.0+)?)?Z?)?$/;
+            function allDayDateTime(value, js, addDays = 0) {
+              const iso = ALL_DAY_RE.exec(String(value).trim());
+              const [year, month, day] = iso
+                ? [Number(iso[1]), Number(iso[2]) - 1, Number(iso[3])]
+                : [js.getFullYear(), js.getMonth(), js.getDate()];
+              const date = new Date(Date.UTC(year, month, day + addDays));
+              const result = cal.createDateTime();
+              result.resetTo(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate(), 0, 0, 0, cal.dtz.floating);
+              result.isDate = true;
+              return result;
+            }
+
             async function createEvent(title, startDate, endDate, location, description, calendarId, allDay, skipReview, status, showAs, categories, onlineMeeting, recurrence, attendees) {
               const providerWrite = { started: false };
               if (!cal || !CalEvent) {
@@ -6094,9 +6215,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 
                 if (endJs) {
                   if (allDay) {
-                    const startDay = new Date(startJs.getFullYear(), startJs.getMonth(), startJs.getDate());
-                    const endDay = new Date(endJs.getFullYear(), endJs.getMonth(), endJs.getDate());
-                    if (endDay.getTime() < startDay.getTime()) {
+                    if (allDayDateTime(endDate, endJs).compare(allDayDateTime(startDate, startJs)) < 0) {
                       return { error: "endDate must not be before startDate" };
                     }
                   } else if (endJs.getTime() <= startJs.getTime()) {
@@ -6108,52 +6227,17 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 event.title = title;
 
                 if (allDay) {
-                  const startDt = cal.createDateTime();
-                  startDt.resetTo(startJs.getFullYear(), startJs.getMonth(), startJs.getDate(), 0, 0, 0, cal.dtz.floating);
-                  startDt.isDate = true;
-                  event.startDate = startDt;
-
-                  const endDt = cal.createDateTime();
-                  if (endJs) {
-                    endDt.resetTo(endJs.getFullYear(), endJs.getMonth(), endJs.getDate(), 0, 0, 0, cal.dtz.floating);
-                    endDt.isDate = true;
-                    // iCal DTEND is exclusive — bump if same as start
-                    if (endDt.compare(startDt) <= 0) {
-                      const bumpedEnd = new Date(endJs.getFullYear(), endJs.getMonth(), endJs.getDate());
-                      bumpedEnd.setDate(bumpedEnd.getDate() + 1);
-                      endDt.resetTo(
-                        bumpedEnd.getFullYear(),
-                        bumpedEnd.getMonth(),
-                        bumpedEnd.getDate(),
-                        0,
-                        0,
-                        0,
-                        cal.dtz.floating
-                      );
-                      endDt.isDate = true;
-                    }
-                  } else {
-                    const defaultEnd = new Date(startJs.getTime());
-                    defaultEnd.setDate(defaultEnd.getDate() + 1);
-                    endDt.resetTo(
-                      defaultEnd.getFullYear(),
-                      defaultEnd.getMonth(),
-                      defaultEnd.getDate(),
-                      0,
-                      0,
-                      0,
-                      cal.dtz.floating
-                    );
-                    endDt.isDate = true;
-                  }
-                  event.endDate = endDt;
+                  event.startDate = allDayDateTime(startDate, startJs);
+                  // endDate names the last day, as in listEvents and
+                  // updateEvent; iCal's DTEND is the day after it.
+                  event.endDate = endJs ? allDayDateTime(endDate, endJs, 1) : allDayDateTime(startDate, startJs, 1);
                 } else {
-                  event.startDate = cal.dtz.jsDateToDateTime(startJs, cal.dtz.defaultTimezone);
+                  event.startDate = calDateTime(startJs, startDate);
                   if (endJs) {
-                    event.endDate = cal.dtz.jsDateToDateTime(endJs, cal.dtz.defaultTimezone);
+                    event.endDate = calDateTime(endJs, endDate);
                   } else {
                     const defaultEnd = new Date(startJs.getTime() + 3600000);
-                    event.endDate = cal.dtz.jsDateToDateTime(defaultEnd, cal.dtz.defaultTimezone);
+                    event.endDate = calDateTime(defaultEnd, startDate);
                   }
                 }
 
@@ -6210,22 +6294,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   return { success: true, operationState: Core.operationState.OPERATION_STATES.SUBMITTED, message: `Event "${title}" added to calendar "${targetCalendar.name}"` };
                 }
 
-                const args = {
-                  calendarEvent: event,
-                  calendar: targetCalendar,
-                  mode: "new",
-                  inTab: false,
-                  onOk(item, calendar) {
-                    calendar.addItem(item);
-                  },
-                };
-
-                win.openDialog(
-                  "chrome://calendar/content/calendar-event-dialog.xhtml",
-                  "_blank",
-                  "centerscreen,chrome,titlebar,toolbar,resizable",
-                  args
-                );
+                // Thunderbird's own function: it changes the event when the user
+                // saves again and keeps the choice whether to notify attendees.
+                win.createEventWithDialog(targetCalendar, null, null, null, event);
 
                 return { success: true, operationState: Core.operationState.OPERATION_STATES.OPENED_FOR_REVIEW, message: `Event dialog opened for "${title}" on calendar "${targetCalendar.name}"` };
               } catch (e) {
@@ -6388,7 +6459,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               if (allDay && item.endDate) {
                 try {
                   const raw = new Date(item.endDate.nativeTime / 1000);
-                  raw.setDate(raw.getDate() - 1);
+                  raw.setUTCDate(raw.getUTCDate() - 1); // local days can have 25 hours
                   endDateISO = raw.toISOString();
                 } catch { /* keep raw value */ }
               }
@@ -6556,12 +6627,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     const js = new Date(dueDate);
                     if (isNaN(js.getTime())) return { error: `Invalid dueDate: ${dueDate}` };
                     if (/^\d{4}-\d{2}-\d{2}$/.test(dueDate.trim())) {
-                      const dt = cal.createDateTime();
-                      dt.resetTo(js.getFullYear(), js.getMonth(), js.getDate(), 0, 0, 0, cal.dtz.floating);
-                      dt.isDate = true;
-                      newItem.dueDate = dt;
+                      newItem.dueDate = allDayDateTime(dueDate, js);
                     } else {
-                      newItem.dueDate = cal.dtz.jsDateToDateTime(js, cal.dtz.defaultTimezone);
+                      newItem.dueDate = calDateTime(js, dueDate);
                     }
                   }
                   changes.push("dueDate");
@@ -6581,7 +6649,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   newItem.percentComplete = clamped;
                   if (clamped === 100) {
                     newItem.setProperty("STATUS", "COMPLETED");
-                    newItem.completedDate = cal.dtz.jsDateToDateTime(new Date(), cal.dtz.defaultTimezone);
+                    newItem.completedDate = calDateTime(new Date());
                   } else if (clamped === 0) {
                     newItem.setProperty("STATUS", "NEEDS-ACTION");
                     newItem.completedDate = null;
@@ -6666,8 +6734,8 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 const endJs = endDate ? new Date(endDate) : new Date(startJs.getTime() + 30 * 86400000);
                 if (isNaN(endJs.getTime())) return { error: `Invalid endDate: ${endDate}` };
 
-                const rangeStart = cal.dtz.jsDateToDateTime(startJs, cal.dtz.defaultTimezone);
-                const rangeEnd = cal.dtz.jsDateToDateTime(endJs, cal.dtz.defaultTimezone);
+                const rangeStart = calDateTime(startJs, startDate);
+                const rangeEnd = calDateTime(endJs, endDate || startDate);
                 const limit = Math.min(Math.max(Math.floor(maxResults || 100), 1), 500);
 
                 // Two-phase query to correctly handle recurring events.
@@ -6792,7 +6860,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 } else {
                   itemFilter |= COMPLETED_YES | COMPLETED_NO;
                 }
-                const TASK_COLLECTION_CAP = limit * 10;
+                const failedCalendars = [];
                 const results = [];
 
                 for (const calendar of targets) {
@@ -6807,12 +6875,13 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                         for (const i of chunk) items.push(i);
                       }
                     }
-                  } catch {
-                    continue; // Skip calendars that fail to query
+                  } catch (e) {
+                    console.warn("thunderbird-mcp: could not read tasks of", calendar.id, e);
+                    failedCalendars.push(calendar.name);
+                    continue;
                   }
 
                   for (const item of items) {
-                    if (results.length >= TASK_COLLECTION_CAP) break;
                     // Filter by due date -- exclude undated tasks when dueBefore is set
                     if (dueBeforeDt) {
                       if (!item.dueDate) continue;
@@ -6832,7 +6901,11 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   if (b.dueDate) return 1;
                   return (a.title || "").localeCompare(b.title || "");
                 });
-                return results.slice(0, limit);
+                const page = results.slice(0, limit);
+                if (!failedCalendars.length) return page;
+                const unread = `Tasks could not be read from: ${failedCalendars.join(", ")}`;
+                if (failedCalendars.length === targets.length) return { error: unread };
+                return setExtraMcpContentBlocks(page, [{ type: "text", text: `Incomplete result: ${unread}` }]);
               } catch (e) {
                 return { error: e.toString() };
               }
@@ -6868,7 +6941,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 return { recDt };
               }
               const tz = (masterItem.startDate && masterItem.startDate.timezone) || cal.dtz.defaultTimezone;
-              return { recDt: cal.dtz.jsDateToDateTime(js, tz) };
+              return { recDt: calDateTime(js, recurrenceId).getInTimezone(tz) };
             }
 
             function findEventOccurrence(masterItem, recurrenceId) {
@@ -6905,7 +6978,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   dt.isDate = true;
                   targetItem.startDate = dt;
                 } else {
-                  targetItem.startDate = cal.dtz.jsDateToDateTime(js, cal.dtz.defaultTimezone);
+                  targetItem.startDate = calDateTime(js, startDate);
                 }
                 changes.push("startDate");
               }
@@ -6923,13 +6996,14 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   dt.isDate = true;
                   targetItem.endDate = dt;
                 } else {
-                  targetItem.endDate = cal.dtz.jsDateToDateTime(js, cal.dtz.defaultTimezone);
+                  targetItem.endDate = calDateTime(js, endDate);
                 }
                 changes.push("endDate");
               }
 
               if (location !== undefined) { targetItem.setProperty("LOCATION", location); changes.push("location"); }
-              if (description !== undefined) { targetItem.setProperty("DESCRIPTION", description); changes.push("description"); }
+              // Also drops the HTML form of the old description, which calendars show first.
+              if (description !== undefined) { targetItem.descriptionText = description; changes.push("description"); }
 
               return { changes };
             }
@@ -7162,6 +7236,8 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               const input = String(text).replace(/\x00/g, "");
               const escapeText = s => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
               const escapeAttr = s => escapeText(s).replace(/"/g, "&quot;");
+              // Links are HTML already; read their entities before escaping again.
+              const readEntities = s => s.replace(/&(amp|lt|gt|quot);/gi, (_, name) => ({ amp: "&", lt: "<", gt: ">", quot: '"' })[name.toLowerCase()]);
               const SAFE_HREF = /^(?:https?:|mailto:)/i;
 
               // Stash sanitized anchors so the global HTML-escape doesn't double-escape
@@ -7171,19 +7247,16 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               const anchors = [];
               let processed = input.replace(/<a\b[^>]*>([\s\S]*?)<\/a>/gi, (whole, inner) => {
                 const hrefMatch = whole.match(/href\s*=\s*(['"])([^'"]*)\1/i);
-                const innerText = escapeText(inner.replace(/<[^>]+>/g, ""));
-                if (!hrefMatch || !SAFE_HREF.test(hrefMatch[2].trim())) {
-                  return innerText;
-                }
-                anchors.push(`<a href="${escapeAttr(hrefMatch[2].trim())}">${innerText}</a>`);
+                const innerText = readEntities(inner.replace(/<[^>]+>/g, ""));
+                const href = hrefMatch ? readEntities(hrefMatch[2]).trim() : "";
+                if (!SAFE_HREF.test(href)) return innerText; // escaped below
+                anchors.push(`<a href="${escapeAttr(href)}">${escapeText(innerText)}</a>`);
                 return `\x00ANCHOR${anchors.length - 1}\x00`;
               });
 
-              // Escape remaining plain text, then auto-link bare URLs.
-              processed = escapeText(processed).replace(
-                /https?:\/\/[^\s<>"]+/g,
-                url => `<a href="${escapeAttr(url)}">${url}</a>`
-              );
+              // Escape the remaining plain text and link bare URLs in it.
+              processed = processed.split(/(https?:\/\/[^\s<>"\x00]+)/).map((part, index) => index % 2
+                ? `<a href="${escapeAttr(part)}">${escapeText(part)}</a>` : escapeText(part)).join("");
 
               // Restore sanitized anchors and convert newlines.
               processed = processed.replace(/\x00ANCHOR(\d+)\x00/g, (_, i) => anchors[i]);
@@ -7203,11 +7276,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   if (isNaN(js.getTime())) return { error: `Invalid dueDate: ${dueDate}` };
                   // Date-only string (YYYY-MM-DD) means all-day
                   if (/^\d{4}-\d{2}-\d{2}$/.test(dueDate.trim())) {
-                    dueDt = cal.createDateTime();
-                    dueDt.resetTo(js.getFullYear(), js.getMonth(), js.getDate(), 0, 0, 0, cal.dtz.floating);
-                    dueDt.isDate = true;
+                    dueDt = allDayDateTime(dueDate, js);
                   } else {
-                    dueDt = cal.dtz.jsDateToDateTime(js, cal.dtz.defaultTimezone);
+                    dueDt = calDateTime(js, dueDate);
                   }
                 }
 
@@ -7988,7 +8059,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   subject: msgHdr.mime2DecodedSubject || msgHdr.subject,
                   author: msgHdr.mime2DecodedAuthor || msgHdr.author,
                   recipients: msgHdr.mime2DecodedRecipients || msgHdr.recipients,
-                  ccList: msgHdr.ccList,
+                  ccList: decodedCcList(msgHdr),
                   date: msgHdr.date ? new Date(msgHdr.date / 1000).toISOString() : null,
                   tags: getUserTags(msgHdr),
                   body: content.body,
@@ -8017,7 +8088,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               try {
                 stream = msgHdr.folder.getMsgInputStream(msgHdr, {});
                 // Latin-1 default preserves raw bytes; UTF-8 corrupts 8-bit content.
-                const raw = readMessageStreamFully(stream);
+                const raw = readMessageStreamFully(stream, RAW_MESSAGE_MAX_BYTES);
                 if (!allowEncrypted) {
                   const state = classifyRawMessageEncryption(raw, 0, {
                     signedRaw: useRawContent || isRawTopLevelMultipartSigned(raw),
@@ -8031,6 +8102,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   rawSource: raw,
                 };
               } catch (e) {
+                if (e?.isStreamSizeLimit) return { error: `Message is too large for rawSource (limit ${RAW_MESSAGE_MAX_BYTES} bytes)` };
                 console.error("thunderbird-mcp: raw source read failed:", e);
                 return { error: "Failed to read raw source" };
               } finally {
@@ -9192,7 +9264,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 	                        const origSubject = msgHdr.mime2DecodedSubject || msgHdr.subject || "";
 	                        composeFields.subject = /^re:/i.test(origSubject) ? origSubject : `Re: ${origSubject}`;
 	                        // The resolved header, not the lookup input (which can be a msgref: reference).
-	                        composeFields.references = `<${msgHdr.messageId}>`;
+	                        composeFields.references = replyReferences(msgHdr);
 	                        composeFields.setHeader("In-Reply-To", `<${msgHdr.messageId}>`);
 
 	                        const dateStr = msgHdr.date ? new Date(msgHdr.date / 1000).toLocaleString() : "";
@@ -9551,7 +9623,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 return { error: `Failed to display message: ${e.message || e}` };
               }
 
-              return { success: true, displayMode: mode, subject: msgHdr.mime2DecodedSubject || msgHdr.subject || "" };
+              const result = { success: true, displayMode: mode };
+              if (clientHasCapability("mail.metadata")) result.subject = msgHdr.mime2DecodedSubject || msgHdr.subject || "";
+              return result;
             }
 
             function isTrashOrDescendant(folder) {
@@ -9634,7 +9708,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 for (const msgId of messageIds) {
                   const hdr = typeof msgId === "string" && msgId ? lookups.get(msgId)?.hdr : null;
                   if (hdr) {
-                    found.push(hdr);
+                    if (!found.some(known => known.messageKey === hdr.messageKey)) found.push(hdr);
                   } else {
                     notFound.push(msgId);
                   }
@@ -9767,6 +9841,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   if (targetResult.error) return targetResult;
                   targetFolder = targetResult.folder;
                   if (isOutboxFolder(targetFolder)) return { error: OUTBOX_DESTINATION_ERROR };
+                  if (!targetFolder.canFileMessages) {
+                    return { error: "Messages cannot be stored in this folder: it is an account or a search folder. Choose another folder from listFolders." };
+                  }
                   const trashError = moveTo ? trashDestinationRestriction(targetFolder) : null;
                   if (trashError) return trashError;
                 }
@@ -9791,7 +9868,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 for (const msgId of messageIds) {
                   const hdr = typeof msgId === "string" && msgId ? lookups.get(msgId)?.hdr : null;
                   if (hdr) {
-                    foundHdrs.push(hdr);
+                    if (!foundHdrs.some(known => known.messageKey === hdr.messageKey)) foundHdrs.push(hdr);
                   } else {
                     notFound.push(msgId);
                   }
@@ -10011,7 +10088,8 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
              * Recursively delete all messages in a folder and its subfolders.
              * Returns total count of messages deleted.
              */
-            function deleteAllMessagesRecursive(folder) {
+            // failed collects the folders that could not be emptied.
+            function deleteAllMessagesRecursive(folder, failed) {
               let count = 0;
               try {
                 const db = folder.msgDatabase;
@@ -10026,10 +10104,11 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               } catch (e) {
                 // Continue traversal; log per-folder failures so partial empties are visible.
                 console.error("thunderbird-mcp: deleteMessages failed for folder", folder?.URI || folder?.name, ":", e);
+                failed.push(folder.URI);
               }
               if (folder.hasSubFolders) {
                 for (const sub of folder.subFolders) {
-                  count += deleteAllMessagesRecursive(sub);
+                  count += deleteAllMessagesRecursive(sub, failed);
                 }
               }
               return count;
@@ -10048,6 +10127,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 }
 
                 const results = [];
+                const failed = [];
                 for (const account of accounts) {
                   const root = account.incomingServer?.rootFolder;
                   if (!root) continue;
@@ -10075,10 +10155,11 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     }
                     results.push({ account: account.key, folder: trash.URI, status: "emptied" });
                   } else {
-                    const deleted = deleteAllMessagesRecursive(trash);
+                    const deleted = deleteAllMessagesRecursive(trash, failed);
                     results.push({ account: account.key, folder: trash.URI, deleted });
                   }
                 }
+                if (failed.length) return { error: "Some folders could not be emptied", failed, results };
                 return { success: true, results };
               } catch (e) {
                 return { error: e.toString() };
@@ -10099,6 +10180,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 }
 
                 const results = [];
+                const failed = [];
                 for (const account of accounts) {
                   const root = account.incomingServer?.rootFolder;
                   if (!root) continue;
@@ -10108,9 +10190,10 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     continue;
                   }
                   // No native emptyJunk in Thunderbird, delete recursively
-                  const deleted = deleteAllMessagesRecursive(junk);
+                  const deleted = deleteAllMessagesRecursive(junk, failed);
                   results.push({ account: account.key, folder: junk.URI, deleted });
                 }
+                if (failed.length) return { error: "Some folders could not be emptied", failed, results };
                 return { success: true, results };
               } catch (e) {
                 return { error: e.toString() };
@@ -10414,7 +10497,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     }
                     if (!reason && ruleTargetRestriction(filter, periodicVisited)) reason = "periodic-filter";
                     if (!reason) reason = getFilterConditionRestriction(filter, { addressBooksRestricted });
-                    if (reason) return `the Post-outgoing filter "${filter.filterName}" would run on the sent copy beyond this client's rights (${reason})`;
+                    if (reason) return `the Post-outgoing ${filterLabel(filter, server)} would run on the sent copy beyond this client's rights (${reason})`;
                   }
                 }
                 return null;
@@ -10468,7 +10551,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   if (inboxRule !== undefined && !(rule.filterType & inboxRule)) continue;
                   const reason = storedRuleRestriction(rule, target);
                   if (reason) {
-                    return { error: `Not permitted for this client: this change can let the filter "${rule.filterName}" of the account this one delivers into act on more messages, and this client may not run it (${reason})` };
+                    return { error: `Not permitted for this client: this change can let the ${filterLabel(rule, target)} of the account this one delivers into act on more messages, and this client may not run it (${reason})` };
                   }
                 }
                 return null;
@@ -10508,6 +10591,19 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               // Messages it puts into an Inbox reach that account's periodic rules.
               if (ruleTargetRestriction(filter, periodicVisited)) return "periodic-filter";
               return getFilterConditionRestriction(filter, { addressBooksRestricted: filterAddressBooksRestricted() });
+            }
+
+            // Names a rule in a refusal, but only to a client that may list it.
+            function filterLabel(filter, server) {
+              const account = MailServices.accounts.findAccountForServer(server);
+              return clientHasCapability("filters.read") && account && isAccountAllowed(account.key)
+                ? `filter "${filter.filterName}"` : "filter";
+            }
+
+            // The name of a rule of the client's own accounts for a result, or
+            // its position if the client may change or run rules but not list them.
+            function visibleFilterName(filter, index) {
+              return clientHasCapability("filters.read") ? filter.filterName : `filter ${index}`;
             }
 
             // Periodic rules run over the whole Inbox again every few minutes
@@ -10556,7 +10652,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     // Also follows the rule's Move/Copy targets (shared visited).
                     const reason = storedRuleRestriction(rule, candidate, { periodicVisited: visited });
                     if (reason) {
-                      return { error: `Not permitted for this client: the periodic filter "${rule.filterName}" runs over the Inbox again and would act on the changed messages, and this client may not run it (${reason})` };
+                      return { error: `Not permitted for this client: the periodic ${filterLabel(rule, candidate)} runs over the Inbox again and would act on the changed messages, and this client may not run it (${reason})` };
                     }
                   }
                 }
@@ -10616,7 +10712,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 const rule = filterList.getFilterAt(i);
                 const reason = storedRuleRestriction(rule, server);
                 if (reason) {
-                  return { error: `Not permitted for this client: this change can let the filter "${rule.filterName}" act on more messages, and this client may not run it (${reason})` };
+                  return { error: `Not permitted for this client: this change can let the ${filterLabel(rule, server)} act on more messages, and this client may not run it (${reason})` };
                 }
               }
               return null;
@@ -10676,7 +10772,8 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 
             function foreignRuleRestriction(accountKey, filter, filterList) {
               if (clientHasCapability("filters.foreign") || filterIsRegistered(accountKey, filter, filterList)) return null;
-              return { error: `Not permitted for this client: the filter "${filter.filterName}" was not created through MCP; changing it requires filters.foreign. Grant it in the Thunderbird MCP options.` };
+              const label = clientHasCapability("filters.read") ? `filter "${filter.filterName}"` : "filter";
+              return { error: `Not permitted for this client: the ${label} was not created through MCP; changing it requires filters.foreign. Grant it in the Thunderbird MCP options.` };
             }
 
             function filterCapabilityError(missing) {
@@ -10966,7 +11063,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 }
 
                 const filter = filterList.getFilterAt(filterIndex);
-                const filterName = filter.filterName;
+                const filterName = visibleFilterName(filter, filterIndex);
                 const foreign = foreignRuleRestriction(account.key, filter, filterList);
                 if (foreign) return foreign;
                 const reach = reachableRulesRestriction(filterList, server, filterIndex + 1, undefined, { exclude: filter });
@@ -11030,7 +11127,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   throw e;
                 }
 
-                return { success: true, name: filter.filterName, fromIndex, toIndex };
+                return { success: true, name: visibleFilterName(filter, fromIndex), fromIndex, toIndex };
               } catch (e) {
                 return { error: e.toString() };
               }
@@ -11078,7 +11175,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     : !(filter.filterType & manualType) ? "non-manual"
                     : filter.unparseable ? "unparseable" : null;
                   if (idle) {
-                    skipped.push({ name: filter.filterName, reason: idle });
+                    skipped.push({ name: visibleFilterName(filter, i), reason: idle });
                     continue;
                   }
                   let reason = getFilterActionRestriction(filter, { allowSending, checkTargetFolder: getAccessibleFolder });
@@ -11093,11 +11190,11 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   // Periodic rules see what this rule changes and copies.
                   if (!reason && rulePeriodicRestriction(filter, folder.server, folder)) reason = "periodic-filter";
                   if (reason === "custom") {
-                    return { error: `Custom filter actions are unsupported (filter: ${filter.filterName})` };
+                    return { error: `Custom filter actions are unsupported (filter: ${visibleFilterName(filter, i)})` };
                   }
                   if (!reason) reason = getFilterConditionRestriction(filter, { addressBooksRestricted });
                   if (reason) {
-                    blocked.push({ name: filter.filterName, reason });
+                    blocked.push({ name: visibleFilterName(filter, i), reason });
                     continue;
                   }
                   // The native folder executor runs every supplied rule. Copy
@@ -11109,7 +11206,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   copySearchTerms(filter, candidate);
                   copyActions(filter, candidate);
                   temporaryList.insertFilterAt(temporaryList.filterCount, candidate);
-                  submitted.push(filter.filterName);
+                  submitted.push(visibleFilterName(filter, i));
                 }
                 // Rules build on each other: one that moves a message away or
                 // stops the processing protects it from those after it. Without

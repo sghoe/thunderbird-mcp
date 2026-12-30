@@ -81,6 +81,7 @@ function loadSend(options = {}) {
     MailServices: {
       accounts: { accounts: [{ key: "account", identities: [identity] }] },
       messageServiceFromURI: () => ({ messageURIToMsgHdr: () => hdr }),
+      headerParser: { makeMimeAddress: (name, email) => (name ? `${name} <${email}>` : email) },
     },
     _pinnedAttachFiles: state.pinned = new Set(),
     _uncertainAttachFiles: state.uncertain = new Set(),
@@ -122,6 +123,7 @@ function loadSend(options = {}) {
     isPrivacyOptInEnabled: () => false,
     getDirectReplyRecipients: () => ({ to: "author@example.test", cc: "" }),
     splitAddressHeader: header => [header],
+    getIdentityAutoRecipientHeader: () => "",
     extractAddressEmail: address => address,
     getDirectQuoteContent: () => (options.encryptedOriginal ? { encrypted: true } : { body: "Original body" }),
     ENCRYPTED_QUOTE_ERROR: "Not sent: the original message is encrypted",
@@ -131,6 +133,7 @@ function loadSend(options = {}) {
   assert.ok(dispositionStart >= 0 && dispositionEnd > dispositionStart, "Missing disposition helper boundaries");
   vm.createContext(sandbox);
   vm.runInContext([
+    source.slice(source.indexOf("function replyReferences("), source.indexOf("// END REPLY RECIPIENTS")),
     source.slice(dispositionStart, dispositionEnd), snippet("DIRECT SEND HELPER"),
     snippet("MIME MESSAGE LOADING"),
     snippet("REPLY TOOL"), snippet("FORWARD TOOL"),
@@ -477,6 +480,15 @@ describe("threading headers of a direct reply (Stage 5 review)", () => {
     assert.equal(h.state.fields.headers["In-Reply-To"], "<original>");
     h.state.listener.onStopSending("id", 0);
     assert.equal((await result).success, true);
+  });
+
+  it("continues the original's References, each once", async () => {
+    const h = loadSend();
+    const thread = ["first", "second", "original", "second"];
+    Object.assign(h.hdr, { numReferences: thread.length, getStringReference: (index) => thread[index] });
+    h.start("reply");
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(h.state.fields.references, "<first> <second> <original>");
   });
 });
 

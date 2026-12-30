@@ -121,10 +121,12 @@ export const ERROR_CATEGORIES = Object.freeze([
   "Invalid tool name",
   "Manual filters are unavailable in this Thunderbird version",
   "Message has zero size - cannot read raw source",
+  "Message is too large for rawSource",
   "Message not found",
   "Message reference is stale",
   "Message reference must be an object with messageId and folderPath",
   "Message-ID is ambiguous",
+  "Messages cannot be stored in this folder",
   "Missing attachment URL",
   "Missing exception",
   "No Thunderbird mail window found",
@@ -160,6 +162,7 @@ export const ERROR_CATEGORIES = Object.freeze([
   "Send failed",
   "Send was not performed",
   "Signature file exceeds the 1 MiB limit or has an invalid size",
+  "Some folders could not be emptied",
   "Special folders",
   "Specify either",
   "Specify messageId or messageIds, not both",
@@ -285,7 +288,7 @@ const DETAILS = new Set(["auth", "parse-error", "dispatch", "listen-all", "loopb
 const ERROR_CLASSES = new Set(["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError",
   "URIError", "EvalError", "AggregateError", "InternalError"]);
 const CLIENT_ID = /^[0-9a-f]{8}$/;
-const CAPABILITY = /^[a-z]+(?:\.[a-z]+)*$/;
+const CAPABILITY = /^[a-z]+(?:\.[a-zA-Z]+)*$/;
 const RESULT_NAME = /^NS_[A-Z0-9_]{1,80}$/;
 
 const known = (set, value) => (set.has(value) ? value : "<invalid>");

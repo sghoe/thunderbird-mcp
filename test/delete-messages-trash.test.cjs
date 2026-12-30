@@ -143,6 +143,15 @@ function toPlainObject(value) {
   return JSON.parse(JSON.stringify(value));
 }
 
+describe("deleteMessages selection", () => {
+  it("deletes a message listed twice only once", () => {
+    const harness = makeHarness({ isTrash: true });
+    const result = harness.deleteMessages([harness.header.messageId, harness.header.messageId], "folder");
+    assert.equal(result.deleted, 1, JSON.stringify(result));
+    assert.equal(harness.deleteCalls[0][0].length, 1);
+  });
+});
+
 describe("deleteMessages trash lookup", () => {
   it("fails without deleting when a non-Drafts folder has no reachable Trash", () => {
     const harness = makeHarness();

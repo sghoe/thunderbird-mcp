@@ -50,6 +50,8 @@ function loadMessageTools({ mime = { contentType: "text/plain", body: "visible" 
     getDirectReplyRecipients: () => ({ to: hdr.author, cc: "" }),
     splitAddressHeader: header => [header],
     extractAddressEmail: address => address,
+    replyReferences: msgHdr => `<${msgHdr.messageId}>`,
+    decodedCcList: msgHdr => msgHdr.ccList || "",
     findMessage: () => ({ msgHdr: hdr, folder }),
     Core,
     // The message's own service: attachment bytes come only from its part URLs.
@@ -780,7 +782,10 @@ describe("Encryption classification before raw output or body fallback", () => {
 // Parsing/entity decoding/CSS normalization belong to Thunderbird; filtering
 // and conversion still run from the production markers above.
 function textNode(textContent) {
-  return { nodeType: 3, textContent, childNodes: [] };
+  return {
+    nodeType: 3, textContent, childNodes: [],
+    remove() { this.parentNode.childNodes.splice(this.parentNode.childNodes.indexOf(this), 1); },
+  };
 }
 
 function commentNode(textContent) {
@@ -1199,6 +1204,48 @@ describe("Message text conversion", () => {
       });
     }
   }
+  it("keeps text with its own size in a container of size 0, but no text that inherits it", () => {
+    const own = (size, text) => elementNode("span", [textNode(text)], {}, { fontSize: size });
+    const html = htmlDocument("newsletter");
+    for (const container of ["0px", "1px", "0.5pt"]) {
+      const { api } = loadHtmlFixture(html, () => documentTree([
+        elementNode("div", [
+          textNode("hidden-secret"), elementNode("b", [textNode("hidden-secret")]), own("2em", "hidden-secret"), own("0px", "hidden-secret"),
+          elementNode("td", [own("14px", "visible")]), elementNode("p", [own("medium", "after")]),
+        ], {}, { fontSize: container }),
+        elementNode("p", [textNode("end")], {}, { fontSize: "0.9em" }),
+      ]));
+      const text = api.stripHtml(html);
+      assert.match(text, /visible[\s\S]*after[\s\S]*end/, container);
+      assert.doesNotMatch(text, /secret/, container);
+    }
+  });
+  it("limits the prefixes of nested quotes and lists without losing text", () => {
+    const html = htmlDocument("nested");
+    for (const tag of ["blockquote", "li"]) {
+      const { api } = loadHtmlFixture(html, () => {
+        let node = elementNode("p", Array.from({ length: 2000 }, (_, i) => [textNode(`line${i}`), elementNode("br")]).flat());
+        for (let depth = 0; depth < 400; depth++) node = elementNode(tag, [node]);
+        return documentTree([node]);
+      });
+      const markdown = api.htmlToMarkdown(html);
+      assert.ok(markdown.length < 400000, `${tag}: ${markdown.length}`);
+      assert.match(markdown, /line0\b/);
+      assert.match(markdown, /line1999\b/);
+    }
+  });
+  it("quotes ordinary nested quotes and lists as before", () => {
+    const html = htmlDocument("quote");
+    const { api } = loadHtmlFixture(html, () => documentTree([
+      elementNode("blockquote", [textNode("a"), elementNode("br"), textNode("b"), elementNode("blockquote", [textNode("c")])]),
+    ]));
+    assert.equal(api.htmlToMarkdown(html), "> a\n> b\n> \n> > c");
+  });
+  it("refuses an oversized rawSource instead of returning part of it", async () => {
+    const { api } = loadMessageTools({ streamError: Object.assign(new Error("limit"), { isStreamSizeLimit: true }) });
+    const result = await api.getMessage("message-1", "folder", false, "text", true);
+    assert.match(result.error, /too large for rawSource \(limit \d+ bytes\)/);
+  });
   it("uses text nodes without reinterpreting decoded text as markup", () => {
     const html = htmlDocument('<p>&lt;template&gt;visible&lt;/template&gt; &amp;lt;</p>');
     const { api } = loadHtmlFixture(html, () => documentTree([elementNode("p", [textNode('<template>visible</template> &lt;')])]));

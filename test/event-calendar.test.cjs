@@ -180,8 +180,53 @@ describe("Calendar date compatibility uses production create/update handlers", (
     const expectedStart = new Date(startDate);
     const expectedEnd = new Date(endDate);
     assert.equal(event.startDate.day, expectedStart.getDate());
-    assert.equal(event.endDate.day, expectedEnd.getDate());
+    // The last day is included; DTEND is the day after it.
+    assert.equal(event.endDate.day, expectedEnd.getDate() + 1);
     assert.equal(event.startDate.isDate, true);
+  });
+
+  it("includes the last day of an all-day event and reads the same dates back, in any time zone", async () => {
+    const previousTimezone = process.env.TZ;
+    try {
+      // Berlin's 25 October 2026 has 25 hours.
+      for (const zone of ["Europe/Berlin", "America/Los_Angeles", "Pacific/Auckland"]) {
+        process.env.TZ = zone;
+        for (const [startDate, endDate, days] of [
+          ["2026-10-24", "2026-10-26", 3], ["2026-10-25", "2026-10-25", 1], ["2026-10-25", undefined, 1],
+          ["2026-10-24T00:00:00.000Z", "2026-10-25T00:00:00.000Z", 2],
+        ]) {
+          const runtime = loadCalendarRuntime({ blockSkipReview: false });
+          const result = await runtime.invoke("createEvent", {
+            title: "Trip", calendarId: "calendar-1", allDay: true, startDate, ...(endDate ? { endDate } : {}), skipReview: true,
+          });
+          assert.equal(result.success, true, result.error);
+          const event = runtime.calls.adds[0];
+          assert.equal((event.endDate.nativeTime - event.startDate.nativeTime) / 86400e6, days, `${zone} ${startDate}`);
+          assert.equal(event.startDate.day, Number(startDate.slice(8, 10)), `${zone} ${startDate}`);
+          runtime.items.set(event.id, event);
+          const [listed] = await runtime.invoke("listEvents", { calendarId: "calendar-1", startDate: "2026-10-20", endDate: "2026-10-30" });
+          assert.equal(listed.endDate, `${(endDate || startDate).slice(0, 10)}T00:00:00.000Z`, `${zone} ${startDate}`);
+        }
+        const refused = await loadCalendarRuntime({ blockSkipReview: false }).invoke("createEvent", {
+          title: "Trip", calendarId: "calendar-1", allDay: true, startDate: "2026-10-24", endDate: "2026-10-23", skipReview: true,
+        });
+        assert.ok(refused.error);
+      }
+    } finally {
+      if (previousTimezone === undefined) delete process.env.TZ;
+      else process.env.TZ = previousTimezone;
+    }
+  });
+
+  it("drops the old HTML form when the description changes", async () => {
+    const runtime = loadCalendarRuntime();
+    const { master } = runtime.seedSeries();
+    master.altrep = "data:text/html,old";
+    const result = await runtime.invoke("updateEvent", { ...ids, description: "New agenda" });
+    assert.equal(result.success, true, result.error);
+    const { item } = runtime.calls.modifies[0];
+    assert.equal(item.getProperty("DESCRIPTION"), "New agenda");
+    assert.equal(item.altrep, null);
   });
 
   for (const occurrence of [false, true]) {

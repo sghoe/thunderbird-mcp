@@ -124,6 +124,32 @@ describe("Calendar provider contract", () => {
     assert.equal(runtime.calendar.getProperty("disabled"), true);
   });
 
+  it("sorts all tasks before limiting them", async () => {
+    const runtime = loadCalendarRuntime();
+    for (let i = 0; i < 40; i++) {
+      const task = runtime.seedTask({ id: `task-${i}` });
+      task.dueDate = runtime.date(`2026-10-${String(1 + (39 - i) % 28).padStart(2, "0")}T10:00:00Z`);
+    }
+    const urgent = runtime.seedTask({ id: "urgent" });
+    urgent.dueDate = runtime.date("2026-09-01T10:00:00Z");
+    const tasks = await runtime.invoke("listTasks", { maxResults: 2 });
+    assert.equal(tasks.length, 2, tasks.error);
+    assert.equal(tasks[0].id, "urgent");
+  });
+
+  it("says when the tasks of a calendar could not be read", async () => {
+    const runtime = loadCalendarRuntime();
+    const broken = loadCalendarRuntime();
+    Object.assign(broken.calendar, { id: "broken", name: "Team", getItemsAsArray: undefined, getItems() { throw new Error("offline"); } });
+    runtime.seedTask({ id: "task" });
+    runtime.cal.manager.getCalendars = () => [broken.calendar, runtime.calendar];
+    const partial = await runtime.invoke("listTasks", {});
+    assert.deepEqual(plain(partial.map(item => item.id)), ["task"]);
+    assert.deepEqual(plain(runtime.buildToolResultContent(partial).slice(1)), [{ type: "text", text: "Incomplete result: Tasks could not be read from: Team" }]);
+    const none = await runtime.invoke("listTasks", { calendarId: "broken" });
+    assert.equal(none.error, "Tasks could not be read from: Team");
+  });
+
   it("skips disabled calendars when listing or choosing a default writable calendar", async () => {
     const runtime = loadCalendarRuntime({ blockSkipReview: false });
     runtime.calendar.setProperty("disabled", true);

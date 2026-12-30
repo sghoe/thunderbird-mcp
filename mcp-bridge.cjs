@@ -739,6 +739,8 @@ const SENSITIVE_ATTACHMENT_PATTERNS = [
   /\.key$/,
   /\.asc$/,
   /\.gpg$/,
+  /\.(ppk|p8|pkcs12|jks|keystore|kdb|ovpn)$/,
+  /\.tfstate(\.backup)?$/,
   // Linux / macOS system directories
   /^\/etc\//,
   /^\/proc\//,
@@ -761,6 +763,14 @@ const SENSITIVE_ATTACHMENT_PATTERNS = [
   /\/\.(?:thunderbird|icedove)(\/|$)/,
   /\/library\/thunderbird(\/|$)/,
   /\/appdata\/roaming\/thunderbird(\/|$)/,
+  // The same data in a profile or mail folder stored elsewhere.
+  /\/[a-z0-9]{8}\.default(-[^/]+)?(\/|$)/,
+  /\/imapmail(\/|$)/,
+  /\/mail\/local folders(\/|$)/,
+  /\/mail\/[^/]+\/(inbox|sent|drafts|templates|trash|junk|archives|unsent messages)(\.sbd\/|\/cur\/|$)/,
+  /\.msf$/,
+  /(^|\/)(abook(-\d+)?|history)\.(sqlite|mab)$/,
+  /(^|\/)global-messages-db\.sqlite$/,
 ];
 
 function getAttachmentExportPathInfo(attachmentPath, exportRoots = [], windows = false) {

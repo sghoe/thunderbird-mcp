@@ -62,13 +62,13 @@ describe("diagnostic log entries", () => {
   it("writes only known values", () => {
     const line = D().formatEntry(Date.UTC(2026, 9, 17, 7, 0, 0), {
       event: "tool", tool: "sendMail", client: "0123abcd", outcome: "error", operationState: "unknown",
-      ms: 120.4, missing: ["compose.send", "bad value!", "alice@corp.test"], error: "Send failed for bob@corp.test",
+      ms: 120.4, missing: ["compose.send", "mail.deletePermanent", "bad value!", "alice@corp.test"], error: "Send failed for bob@corp.test",
       body: "secret body", token: "a".repeat(64),
     }, { toolNames: TOOLS });
     const entry = JSON.parse(line);
     assert.deepEqual(entry, {
       t: "2026-10-17T07:00:00.000Z", event: "tool", tool: "sendMail", client: "0123abcd", outcome: "error",
-      operationState: "unknown", ms: 120, missing: ["compose.send"], error: "Send failed",
+      operationState: "unknown", ms: 120, missing: ["compose.send", "mail.deletePermanent"], error: "Send failed",
     });
     assert.doesNotMatch(line, /secret body|aaaaaaaa|bob|alice/);
     const odd = JSON.parse(D().formatEntry(0, {

@@ -178,7 +178,7 @@ export function buildTools({ getMessagesLimit, maxAttachments, phoneTypes, addre
         bodyFormat: { type: "string", enum: ["markdown", "text", "html"], description: "Body output format: 'markdown' (default; HTML conversion allows only http/https/mailto links and replaces images with alt text; plain-text bodies only escape image openers, preserving other Markdown/HTML), 'text' (plain text), 'html' (unchanged, untrusted HTML). HTML input over 2 MiB is truncated before markdown/text conversion, with a notice." },
         maxBodyChars: { type: "integer", description: "Return at most this many characters of the body (default: no limit). A shortened result adds bodyTruncated: true, bodyLength (total characters) and nextBodyOffset. Ignored when rawSource is true." },
         bodyOffset: { type: "integer", description: "Start the returned body at this character, e.g. nextBodyOffset of the previous call (default: 0). Use the same bodyFormat for all parts. Ignored when rawSource is true." },
-        rawSource: { type: "boolean", description: "If true, return untrusted raw RFC 2822 message source (all headers + MIME parts). Useful for extracting calendar invites, S/MIME data, or debugging. Other fields (body, attachments) are omitted when this is set. Note: requires local/offline message copy; IMAP messages not cached offline may fail." },
+        rawSource: { type: "boolean", description: "If true, return untrusted raw RFC 2822 message source (all headers + MIME parts). Useful for extracting calendar invites, S/MIME data, or debugging. Other fields (body, attachments) are omitted when this is set. Note: requires local/offline message copy; IMAP messages not cached offline may fail. Messages over 50 MiB are refused." },
       },
       required: ["messageId", "folderPath"],
     },
@@ -218,7 +218,7 @@ export function buildTools({ getMessagesLimit, maxAttachments, phoneTypes, addre
     name: "sendMail",
     group: "messages", crud: "create",
     title: "Compose Mail",
-    description: "Compose a new email in a review window. The skipReview safety block is on by default; direct sending is honored only when the user explicitly disables that preference. Direct sending includes the identity signature unless includeSignature is false.",
+    description: "Compose a new email in a review window. The skipReview safety block is on by default; direct sending is honored only when the user explicitly disables that preference. Direct sending includes the identity signature unless includeSignature is false, and the Reply-To and automatic Cc/Bcc set for the identity in Thunderbird.",
     inputSchema: {
       type: "object",
       properties: {
@@ -278,7 +278,7 @@ export function buildTools({ getMessagesLimit, maxAttachments, phoneTypes, addre
       properties: {
         title: { type: "string", description: "Event title" },
         startDate: { type: "string", description: "Start date/time in ISO 8601 format" },
-        endDate: { type: "string", description: "End date/time in ISO 8601 (defaults to startDate + 1h for timed, +1 day for all-day)" },
+        endDate: { type: "string", description: "End date/time in ISO 8601 (default: startDate + 1h). For all-day events the last day, included, as in listEvents (default: startDate)" },
         location: { type: "string", description: "Event location" },
         description: { type: "string", description: "Event description" },
         calendarId: { type: "string", description: "Target calendar ID (from listCalendars, defaults to first enabled writable calendar)" },
@@ -322,7 +322,7 @@ export function buildTools({ getMessagesLimit, maxAttachments, phoneTypes, addre
         calendarId: { type: "string", description: "The calendar ID containing the event (from listEvents results)" },
         title: { type: "string", description: "New event title (optional)" },
         startDate: { type: "string", description: "New start date/time in ISO 8601 format (optional)" },
-        endDate: { type: "string", description: "New end date/time in ISO 8601 format (optional)" },
+        endDate: { type: "string", description: "New end date/time in ISO 8601 format (optional). For all-day events the last day, included" },
         location: { type: "string", description: "New event location (optional)" },
         description: { type: "string", description: "New event description (optional)" },
         status: { type: "string", description: "New VEVENT STATUS: 'tentative', 'confirmed', or 'cancelled'; an empty string removes it (optional)" },

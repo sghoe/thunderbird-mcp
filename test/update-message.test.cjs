@@ -13,7 +13,7 @@ function makeHarness({ crossAccount = false, denied = [], copyError = false, fil
   const periodicBlocked = [];
   const server = { type: "imap" };
   const otherServer = { type: "imap" };
-  const headers = [{ messageId: "one" }, { messageId: "two" }];
+  const headers = [{ messageId: "one", messageKey: 1 }, { messageId: "two", messageKey: 2 }];
   const folder = {
     server, URI: "imap://one/Sent", hasSubFolders: false,
     updateFolder() {},
@@ -26,8 +26,8 @@ function makeHarness({ crossAccount = false, denied = [], copyError = false, fil
     addKeywordsToMessages: (hdrs, value) => mutations.push(["addTags", hdrs, value]),
     removeKeywordsFromMessages: (hdrs, value) => mutations.push(["removeTags", hdrs, value]),
   };
-  const target = { server: crossAccount ? otherServer : server, URI: "imap://target/Project", hasSubFolders: false };
-  const trash = { server, URI: "imap://one/Trash", hasSubFolders: false, getFlag: flag => flag === 0x100 };
+  const target = { server: crossAccount ? otherServer : server, URI: "imap://target/Project", hasSubFolders: false, canFileMessages: true };
+  const trash = { server, URI: "imap://one/Trash", hasSubFolders: false, canFileMessages: true, getFlag: flag => flag === 0x100 };
   const outbox = { server, URI: "mailbox://one/Unsent%20Messages", hasSubFolders: false, isSpecialFolder: flag => flag === OUTBOX_FLAG };
   const nestedOutbox = {
     server, URI: "mailbox://one/Unsent%20Messages/Nested", hasSubFolders: false,
@@ -69,6 +69,26 @@ describe("periodic filters see changed state and moved messages", () => {
     h.periodicBlocked.push(h.target.server);
     assert.equal((await h.update({ copyTo: h.target.URI })).error, "periodic filter refused");
     assert.equal(h.copies.length, 0);
+  });
+});
+
+describe("updateMessage selection and target", () => {
+  it("changes a message listed twice only once", async () => {
+    const h = makeHarness();
+    const result = await h.update({ messageId: undefined, messageIds: ["one", "two", "one"], copyTo: h.target.URI });
+    assert.equal(result.success, true, result.error);
+    assert.equal(result.updated, 2);
+    assert.equal(h.copies[0][1].length, 2);
+  });
+
+  it("refuses accounts and search folders as target", async () => {
+    for (const change of ["copyTo", "moveTo"]) {
+      const h = makeHarness();
+      h.target.canFileMessages = false;
+      const result = await h.update({ read: true, [change]: h.target.URI });
+      assert.match(result.error, /cannot be stored in this folder/);
+      assert.equal(h.copies.length + h.mutations.length, 0);
+    }
   });
 });
 

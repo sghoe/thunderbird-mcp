@@ -777,7 +777,9 @@ describe("filter conditions and reply copies in Trash (native)", { skip: !h.thun
       `, { inbox: `${ALICE}/Inbox` });
       try {
         const draft = await tb.call("saveDraft", { to: "x@sink.test", subject: "periodic-x draft", body: "b", from: "id1" }, { client: "drafts-only" });
-        assert.match(draft.result?.error || "", /periodic filter "Periodic forward"/, JSON.stringify(draft));
+        // This client may not list filters, so the rule stays unnamed.
+        assert.match(draft.result?.error || "", /the periodic filter runs over the Inbox again/, JSON.stringify(draft));
+        assert.doesNotMatch(JSON.stringify(draft), /Periodic forward/);
       } finally {
         await tb.marionette.run(`
           const { MailServices } = ChromeUtils.importESModule("resource:///modules/MailServices.sys.mjs");

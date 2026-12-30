@@ -86,6 +86,7 @@ function loadTools({ allowed = false, streamError = null } = {}) {
     openFolder: () => ({ folder, db: folder.msgDatabase }),
     getAccessibleAccounts: () => [],
     getUserTags: () => [],
+    clientHasCapability: (name) => !sandbox.__missing?.includes(name),
     // Periodic rules of the message's Inbox (Stage 4); tests may block.
     periodicFolderRestriction: () => sandbox.__periodic || null,
     DEFAULT_MAX_RESULTS: 50,
@@ -225,6 +226,14 @@ describe("displayMessage while encrypted message access is off", () => {
       const result = h.api.displayMessage("message", h.folder.URI);
       assert.equal(result.success, true, result.error);
       assert.equal(h.stats.displayed, 1);
+      assert.equal(typeof result.subject, "string");
     }
+  });
+
+  it("returns the subject only to clients that may read metadata", () => {
+    const h = loadTools();
+    h.add({ id: "message", raw: CLEAR_RAW });
+    h.api.__missing = ["mail.metadata"];
+    assert.deepEqual(plain(h.api.displayMessage("message", h.folder.URI)), { success: true, displayMode: "3pane" });
   });
 });

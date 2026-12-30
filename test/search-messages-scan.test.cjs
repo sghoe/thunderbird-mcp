@@ -459,6 +459,25 @@ describe("searchMessages production budget, mutations and access", () => {
 });
 
 describe("searchMessages production Gloda collection", () => {
+  it("searches the folder, and below it only with includeSubfolders", async () => {
+    const sub = makeFolder("Work/Sub", { messages: [{ messageId: "sub" }] });
+    const work = makeFolder("Work", { messages: [{ messageId: "work" }], children: [sub] });
+    const other = makeFolder("Workshop", { messages: [{ messageId: "other" }] });
+    const root = makeFolder("", { children: [work, other], isServer: true });
+    const glodaItems = [work, sub, other].flatMap((folder) => Array.from(folder.headers.values(), folderMessage => ({ folderMessage })));
+    for (const [includeSubfolders, expected] of [[undefined, ["sub", "work"]], [true, ["sub", "work"]], [false, ["work"]]]) {
+      const h = makeHarness({ roots: [root], glodaItems });
+      const result = await h.search({ query: "body query", searchBody: true, folderPath: work.URI, includeSubfolders });
+      assert.deepEqual(result.map((row) => row.id).sort(), expected, String(includeSubfolders));
+    }
+  });
+
+  it("finds and returns decoded Cc names in the header search", async () => {
+    const folder = makeFolder("INBOX", { messages: [{ messageId: "cc", ccList: "=?utf-8?q?Alexander_Muster?= <a@a.test>" }] });
+    const result = await makeHarness({ roots: [folder] }).search({ query: "alexander muster" });
+    assert.deepEqual(result.map((row) => row.ccList), ["Alexander Muster <a@a.test>"]);
+  });
+
   for (const offset of [undefined, null]) {
     it(`keeps plain arrays without completeness fields when offset is ${offset}`, async () => {
       const folder = makeFolder("Archive", { count: 2 });
